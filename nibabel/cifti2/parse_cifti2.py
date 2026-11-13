@@ -105,20 +105,6 @@ class _Cifti2AsNiftiHeader(Nifti2Header):
             rep.fix_msg = 'setting qfac to 1'
         return hdr, rep
 
-    @staticmethod
-    def _chk_pixdims(hdr, fix=False):
-        rep = Report(HeaderDataError)
-        pixdims = hdr['pixdim']
-        spat_dims = pixdims[1:4]
-        if not np.any(spat_dims < 0):
-            return hdr, rep
-        rep.problem_level = 35
-        rep.problem_msg = 'pixdim[1,2,3] should be zero or positive'
-        if fix:
-            hdr['pixdim'][1:4] = np.abs(spat_dims)
-            rep.fix_msg = 'setting to abs of pixdim values'
-        return hdr, rep
-
 
 class _Cifti2AsNiftiImage(Nifti2Image):
     """Load a NIfTI2 image with a Cifti2 header"""
