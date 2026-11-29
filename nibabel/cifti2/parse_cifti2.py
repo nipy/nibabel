@@ -89,7 +89,7 @@ class _Cifti2AsNiftiHeader(Nifti2Header):
     def may_contain_header(klass, binaryblock):
         if not super().may_contain_header(binaryblock):
             return False
-        hdr = klass(binaryblock=binaryblock[: klass.sizeof_hdr])
+        hdr = klass(binaryblock=binaryblock[: klass.sizeof_hdr], check=False)
         return klass._valid_intent_code(hdr.get_intent('code')[0])
 
     @staticmethod
