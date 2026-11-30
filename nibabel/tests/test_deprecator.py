@@ -1,11 +1,11 @@
 """Testing deprecator module / Deprecator class"""
 
 import sys
-import warnings
 from functools import partial
 from textwrap import indent
 
 import pytest
+from numpy.testing import assert_warns
 
 from nibabel.deprecator import (
     TESTCLEANUP,
@@ -15,10 +15,6 @@ from nibabel.deprecator import (
     _add_dep_doc,
     _ensure_cr,
 )
-
-from ..testing import clear_and_catch_warnings
-
-_OWN_MODULE = sys.modules[__name__]
 
 func_docstring = f"""A docstring
 
@@ -148,11 +144,8 @@ foo
 
         # Check different warnings and errors
         func = dec('foo', warn_class=UserWarning)(func_no_doc)
-        with clear_and_catch_warnings(modules=[_OWN_MODULE]) as w:
-            warnings.simplefilter('always')
+        with assert_warns(UserWarning):
             assert func() is None
-            assert len(w) == 1
-            assert w[0].category is UserWarning
 
         func = dec('foo', error_class=CustomError)(func_no_doc)
         with pytest.deprecated_call():
