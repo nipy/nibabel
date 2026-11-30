@@ -389,6 +389,18 @@ def test_label_shape(tmp_path, read_scalars, n_vertices):
     np.testing.assert_array_equal(labels, vertices)
 
 
+@pytest.mark.parametrize('bad_label', [-2, 11403468])
+def test_write_annot_invalid_label(tmp_path, bad_label):
+    annotation = tmp_path / 'test.annot'
+    annotation.write_bytes(b'original')
+    labels = np.array([0, bad_label])
+    ctab = np.array([[255, 0, 0, 0], [0, 255, 0, 0]])
+
+    with pytest.raises(ValueError, match='row indices into ctab'):
+        write_annot(annotation, labels, ctab, ['red', 'green'])
+    assert annotation.read_bytes() == b'original'
+
+
 @pytest.mark.thread_unsafe
 def test_write_annot_maxstruct():
     """Test writing ANNOT files with repeated labels"""
