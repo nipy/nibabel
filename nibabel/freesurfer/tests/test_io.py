@@ -389,7 +389,18 @@ def test_label_shape(tmp_path, read_scalars, n_vertices):
     np.testing.assert_array_equal(labels, vertices)
 
 
-@pytest.mark.parametrize('bad_label', [-2, 11403468])
+def test_write_annot_label_boundaries(tmp_path):
+    annotation = tmp_path / 'test.annot'
+    labels = np.array([-1, 0, 1], dtype=np.int32)
+    ctab = np.array([[255, 0, 0, 0], [0, 255, 0, 0]], dtype=np.int32)
+    write_annot(annotation, labels, ctab, ['red', 'green'])
+    written_labels, written_ctab, written_names = read_annot(annotation)
+    np.testing.assert_array_equal(written_labels, labels)
+    np.testing.assert_array_equal(written_ctab[:, :4], ctab)
+    assert written_names == [b'red', b'green']
+
+
+@pytest.mark.parametrize('bad_label', [-2, 2, 11403468])
 def test_write_annot_invalid_label(tmp_path, bad_label):
     annotation = tmp_path / 'test.annot'
     annotation.write_bytes(b'original')
