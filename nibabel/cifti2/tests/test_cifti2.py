@@ -428,6 +428,7 @@ def test_transposed_proxy_roundtrip():
     transposed = loaded.dataobj.T
     assert transposed.is_proxy
     swapped = ci.Cifti2Image(transposed, header=(brain, scalar))
+    assert not swapped.in_memory
     reloaded = ci.Cifti2Image.from_bytes(swapped.to_bytes())
     assert reloaded.header.get_axis(0) == brain
     assert reloaded.header.get_axis(1) == scalar
