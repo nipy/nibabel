@@ -231,6 +231,7 @@ class ArrayProxy(ArrayLike):
             mmap=self._mmap,
             keep_file_open=self._keep_file_open,
         )
+        new.order = self.order
         if self._has_fh():
             new._lock = self._lock
         return new
@@ -342,6 +343,26 @@ class ArrayProxy(ArrayLike):
     @property
     def ndim(self):
         return len(self.shape)
+
+    @property
+    def T(self) -> Self:
+        """Return a proxy with reversed axes, without reading the data.
+
+        The new proxy interprets the same contiguous data in the opposite
+        storage order. Subclasses with axis-dependent data interpretation,
+        such as per-volume scaling, must override this property.
+
+        Raises
+        ------
+        ValueError
+            If the proxy has a storage order other than C or F.
+        """
+        if self.order not in ('C', 'F'):
+            raise ValueError('ArrayProxy.T requires C or F storage order')
+        new = self.copy()
+        new._shape = self._shape[::-1]
+        new.order = 'C' if self.order == 'F' else 'F'
+        return new
 
     @property
     def dtype(self):
@@ -478,11 +499,13 @@ class ArrayProxy(ArrayLike):
 
         if np.prod(shape) != size:
             raise ValueError(f'cannot reshape array of size {size:d} into shape {shape!s}')
-        return self.__class__(
+        new = self.__class__(
             file_like=self.file_like,
             spec=(shape, self._dtype, self._offset, self._slope, self._inter),
             mmap=self._mmap,
         )
+        new.order = self.order
+        return new
 
 
 def is_proxy(obj):

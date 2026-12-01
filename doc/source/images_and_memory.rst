@@ -222,4 +222,17 @@ You can use array proxy slicing to do this more efficiently:
 The slicing call in ``proxy_img.dataobj[..., 1]`` will only load the data from
 disk that you need to fill the memory of ``vol1``.
 
+For contiguous data backed by an :class:`~nibabel.arrayproxy.ArrayProxy`,
+``.T`` reverses the axes and returns another proxy. Reading from that proxy
+uses the transposed axis order, so the original last axis is now first:
+
+>>> transposed = proxy_img.dataobj.T
+>>> transposed.shape
+(2, 24, 96, 128)
+>>> np.array_equal(transposed[1], vol1.T)
+True
+
+When constructing a new CIFTI-2 image with a transposed data proxy, reverse
+the header's axes to match the data.
+
 .. include:: links_names.txt

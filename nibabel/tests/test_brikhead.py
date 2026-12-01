@@ -7,6 +7,7 @@
 #
 ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ##
 
+from io import BytesIO
 from os.path import join as pjoin
 
 import numpy as np
@@ -66,6 +67,22 @@ EXAMPLE_BAD_IMAGES = [
     dict(head=pjoin(data_path, 'bad_datatype+orig.HEAD'), err=brikhead.AFNIImageError),
     dict(head=pjoin(data_path, 'bad_attribute+orig.HEAD'), err=brikhead.AFNIHeaderError),
 ]
+
+
+def test_scaled_afni_proxy_transpose():
+    header = brikhead.AFNIHeader(
+        {
+            'BYTEORDER_STRING': 'LSB_FIRST',
+            'BRICK_TYPES': 1,
+            'DATASET_RANK': [3, 2],
+            'DATASET_DIMENSIONS': [2, 3, 4],
+            'DELTA': [1, 1, 1],
+            'BRICK_FLOAT_FACS': [2, 3],
+        }
+    )
+    proxy = brikhead.AFNIArrayProxy(BytesIO(), header)
+    with pytest.raises(NotImplementedError, match='AFNI'):
+        proxy.T
 
 
 class TestAFNIHeader:
