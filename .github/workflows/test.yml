@@ -106,6 +106,33 @@ jobs:
       - name: Run tests
         run: pytest --doctest-modules --doctest-plus -v --pyargs nibabel -n auto
 
+  test-s390x:
+    name: Test big-endian s390x
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+        with:
+          platforms: s390x
+      - name: Run byte-order and volume utility tests
+        run: |
+          docker run --rm --platform linux/s390x \
+            --mount "type=bind,source=$PWD,target=/source,readonly" \
+            --workdir /source --env PYTHONDONTWRITEBYTECODE=1 \
+            debian:trixie-slim@sha256:19aafe9757698a4ee316a8aeaeeeb2a34bb553220b667ed484db3a18f536fe16 \
+            sh -ec '
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                python3-numpy python3-packaging python3-pytest python3-typing-extensions
+              python3 -c "import platform, sys; assert platform.machine() == \"s390x\" and sys.byteorder == \"big\""
+              python3 -m pytest -o addopts= -p no:cacheprovider \
+                nibabel/tests/test_volumeutils.py nibabel/tests/test_wrapstruct.py
+            '
+
   tox:
     # Check each OS, all supported Python, minimum versions and latest releases
     runs-on: ${{ matrix.os }}
