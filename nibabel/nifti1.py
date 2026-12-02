@@ -2020,7 +2020,12 @@ class Nifti1Pair(analyze.AnalyzeImage):
         space to which the affine is pointing.  The :meth:`set_sform` and
         :meth:`set_qform` methods can be used to update the codes after an image
         has been created - see those methods, and the :ref:`manual
-        <default-sform-qform-codes>` for more details.  """
+        <default-sform-qform-codes>` for more details.
+
+        The `extra` dictionary is available only in memory. Use a
+        :class:`~nibabel.nifti1.Nifti1Extension` in
+        ``img.header.extensions`` to save extra metadata with the image.
+        """
 
     def update_header(self):
         """Harmonize header with image data and affine

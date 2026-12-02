@@ -485,6 +485,22 @@ find an optimum slope and intercept to best preserve the precision of the data
 in the output data type.  Because nibabel will set the scaling to undefined
 when loading the image, or creating a new image, this is the default behavior.
 
+Saving extra metadata
+=====================
+
+The image's ``extra`` dictionary holds metadata only in memory. To save metadata
+with the image, append a :class:`~nibabel.nifti1.Nifti1Extension` to its header.
+Choose the extension code and encode the content for the reader that will use
+it. A comment extension can store a short UTF-8 note:
+
+>>> array_img.header.extensions.append(
+...     nib.nifti1.Nifti1Extension('comment', 'Example note'.encode('utf-8'))
+... )
+>>> nib.save(array_img, 'with_extension.nii')
+>>> loaded_img = nib.load('with_extension.nii')
+>>> loaded_img.header.extensions[-1].text
+'Example note'
+
 .. testcleanup::
 
     os.chdir(pwd)
