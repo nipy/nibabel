@@ -130,7 +130,10 @@ jobs:
                 python3-numpy python3-packaging python3-pytest python3-typing-extensions
               python3 -c "import platform, sys; assert platform.machine() == \"s390x\" and sys.byteorder == \"big\""
               python3 -m pytest -o addopts= -p no:cacheprovider \
-                nibabel/tests/test_volumeutils.py nibabel/tests/test_wrapstruct.py
+                nibabel/tests/test_endiancodes.py nibabel/tests/test_volumeutils.py \
+                nibabel/tests/test_wrapstruct.py nibabel/tests/test_analyze.py \
+                nibabel/tests/test_nifti1.py nibabel/tests/test_nifti2.py \
+                nibabel/freesurfer/tests/test_mghformat.py
             '
 
   tox:
