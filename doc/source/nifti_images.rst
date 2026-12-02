@@ -485,8 +485,9 @@ find an optimum slope and intercept to best preserve the precision of the data
 in the output data type.  Because nibabel will set the scaling to undefined
 when loading the image, or creating a new image, this is the default behavior.
 
+*********************
 Saving extra metadata
-=====================
+*********************
 
 The image's ``extra`` dictionary holds metadata only in memory. To save metadata
 with the image, append a :class:`~nibabel.nifti1.Nifti1Extension` to its header.

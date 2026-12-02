@@ -2023,8 +2023,8 @@ class Nifti1Pair(analyze.AnalyzeImage):
         <default-sform-qform-codes>` for more details.
 
         The `extra` dictionary is available only in memory. Use a
-        :class:`~nibabel.nifti1.Nifti1Extension` in
-        ``img.header.extensions`` to save extra metadata with the image.
+        :class:`~nibabel.nifti1.Nifti1Extension` in the image's
+        ``header.extensions`` to save extra metadata with the image.
         """
 
     def update_header(self):
