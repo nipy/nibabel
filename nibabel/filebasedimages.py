@@ -31,6 +31,31 @@ class ImageFileError(Exception):
     pass
 
 
+def _preserve_write_scaling(source: FileBasedImage, target: FileBasedImage) -> None:
+    """Preserve explicit write scaling when a save converts image formats."""
+    if source is target:
+        return
+    read_scaling = getattr(source.header, 'get_slope_inter', None)
+    if read_scaling is None:
+        return
+    slope, intercept = read_scaling()
+    if slope is None:
+        # Scaling on an already-loaded proxy is part of its data access,
+        # not a request to apply the same metadata again on write.
+        return
+    if intercept is None:
+        intercept = 0
+    write_scaling = getattr(target.header, 'set_slope_inter', None)
+    if write_scaling is not None:
+        write_scaling(slope, intercept)
+    elif slope != 1 or intercept != 0:
+        from .spatialimages import HeaderTypeError
+
+        raise HeaderTypeError(
+            f'{type(target).__name__} cannot store nonidentity slope or intercept'
+        )
+
+
 class FileBasedHeader:
     """Template class to implement header protocol"""
 
@@ -352,8 +377,9 @@ class FileBasedImage:
         filename : str
            Filename, implying name to which to save image.
         """
-        img = klass.from_image(img)
-        img.to_filename(filename)
+        converted = klass.from_image(img)
+        _preserve_write_scaling(img, converted)
+        converted.to_filename(filename)
 
     @classmethod
     def from_image(klass, img: FileBasedImage) -> Self:
