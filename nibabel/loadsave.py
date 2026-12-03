@@ -205,6 +205,12 @@ def save(img: FileBasedImage, filename: FileSpec, **kwargs) -> None:
         else:
             raise err
 
+        converted.to_filename(filename, **kwargs)
+        return
+
+    # from_image resets scaling, but changing only the NIfTI storage layout
+    # should preserve the same explicitly requested write scaling.
+    converted.header.set_slope_inter(*img.header.get_slope_inter())
     converted.to_filename(filename, **kwargs)
 
 
