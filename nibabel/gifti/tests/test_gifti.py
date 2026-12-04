@@ -10,7 +10,8 @@ from numpy.testing import assert_array_equal
 
 from nibabel.tmpdirs import InTemporaryDirectory
 
-from ... import load
+from ... import load, save
+from ..._compression import HAVE_ZSTD
 from ...fileholders import FileHolder
 from ...nifti1 import data_type_codes
 from ...testing import deprecated_to, expires, get_test_data
@@ -578,6 +579,19 @@ def test_darray_dtype_coercion_failures():
         da_copy = gii_copy.darrays[0]
         assert np.dtype(da_copy.data.dtype) == np.dtype(darray_dtype)
         assert_array_equal(da_copy.data, da.data)
+
+
+@pytest.mark.parametrize('ext', ['.gii', '.gii.gz', '.gii.bz2', '.gii.zst'])
+def test_save_load_compressed(tmp_path, ext):
+    if ext.endswith('.zst') and not HAVE_ZSTD:
+        pytest.skip('zstd support not available')
+    data = np.arange(5, dtype=np.float32)
+    fname = tmp_path / f'test{ext}'
+    save(GiftiImage(darrays=[GiftiDataArray(data)]), fname)
+    assert fname.read_bytes().startswith(b'<?xml') == (ext == '.gii')
+    img = load(fname)
+    assert isinstance(img, GiftiImage)
+    assert_array_equal(img.darrays[0].data, data)
 
 
 @pytest.mark.thread_unsafe
