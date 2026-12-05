@@ -407,3 +407,27 @@ def test_write_annot_maxstruct():
         assert np.array_equal(labels, rt_labels)
         assert np.array_equal(rgba, rt_ctab[:, :4])
         assert names == [n.decode('ascii') for n in rt_names]
+
+
+@pytest.mark.parametrize(
+    'dtype',
+    [np.uint8, np.int16, np.uint16, np.int32, np.int64, np.float16, np.float32, np.float64],
+)
+def test_write_annot_ctab_dtype(tmp_path, dtype):
+    """Test writing .annot files across narrow/float colour table dtypes (GH-1644)."""
+    colours = np.array(
+        [[25, 5, 25, 0], [140, 220, 220, 0], [255, 192, 32, 0]],
+        dtype=dtype,
+    )
+    labels = np.array([0, 1, 2, 1, 2], dtype=np.int32)
+    names = ['a', 'b', 'c']
+    annot_path = tmp_path / 'colours.annot'
+
+    with clear_and_catch_warnings() as w:
+        write_annot(annot_path, labels, colours, names)
+    assert len(w) == 0
+
+    rt_labels, rt_ctab, rt_names = read_annot(annot_path)
+    np.testing.assert_array_equal(rt_labels, labels)
+    np.testing.assert_array_equal(rt_ctab[:, :4], colours.astype(np.int32))
+    assert [n.decode('ascii') for n in rt_names] == names
