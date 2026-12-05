@@ -471,9 +471,11 @@ def test_truncated_load():
         gen_info, slice_info = parse_PAR_header(fobj)
     with pytest.raises(PARRECError):
         PARRECHeader(gen_info, slice_info)
-    with clear_and_catch_warnings(record=True) as wlist:
+    with pytest.warns(
+        UserWarning, match='Header inconsistency: Found 3 dynamic scan values'
+    ) as caught:
         PARRECHeader(gen_info, slice_info, True)
-        assert len(wlist) == 1
+    assert len(caught) == 1
 
 
 def test_truncated_general_info_line():
@@ -642,9 +644,9 @@ def test_truncations():
     with pytest.raises(PARRECError):
         PARRECHeader(gen_info, slice_info[:-1])
     # When we are permissive, we raise a warning, and drop a volume
-    with clear_and_catch_warnings(modules=[parrec], record=True) as wlist:
+    with pytest.warns(UserWarning, match='Found one or more partial volume') as caught:
         hdr = PARRECHeader(gen_info, slice_info[:-1], permit_truncated=True)
-        assert len(wlist) == 1
+    assert len(caught) == 1
     assert hdr.get_data_shape() == (80, 80, 10)
     # Increase max slices to raise error
     gen_info['max_slices'] = 11
