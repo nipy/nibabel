@@ -294,6 +294,59 @@ def test_reshaped_is_proxy():
         prox.reshape((2, -1, 5))
 
 
+@pytest.mark.parametrize(('order', 'transposed_order'), [('C', 'F'), ('F', 'C')])
+def test_transpose(order, transposed_order):
+    data = np.arange(24, dtype='>i2').reshape((2, 3, 4))
+    fileobj = BytesIO(b'padding' + data.tobytes(order=order))
+    proxy = ArrayProxy(fileobj, (data.shape, data.dtype, 7, 2.5, -3), order=order)
+
+    with (
+        mock.patch.object(fileobj, 'read', side_effect=AssertionError),
+        mock.patch.object(fileobj, 'readinto', side_effect=AssertionError),
+    ):
+        transposed = proxy.T
+
+    assert is_proxy(transposed)
+    assert transposed.shape == data.shape[::-1]
+    assert transposed.order == transposed_order
+    assert transposed.file_like is fileobj
+    assert transposed._lock is proxy._lock
+    assert proxy.shape == data.shape
+    assert proxy.order == order
+
+    expected = (2.5 * data - 3).T
+    slicer = (1, slice(None, None, -1), 0)
+    with mock.patch.object(fileobj, 'read', wraps=fileobj.read) as read:
+        assert_array_equal(transposed[slicer], expected[slicer])
+        assert 0 < sum(call.args[0] for call in read.call_args_list) < data.nbytes
+    assert_array_equal(np.asarray(transposed), expected)
+    assert_array_equal(transposed.copy(), expected)
+    assert_array_equal(transposed.T, expected.T)
+
+
+def test_transpose_keeps_file_open(tmp_path):
+    data = np.arange(6, dtype=np.int16).reshape((2, 3), order='F')
+    path = tmp_path / 'data.bin'
+    path.write_bytes(data.tobytes(order='F'))
+    proxy = ArrayProxy(str(path), (data.shape, data.dtype), mmap='r', keep_file_open=True)
+    np.asarray(proxy)
+    transposed = proxy.T
+
+    assert transposed._keep_file_open
+    del proxy
+    result = transposed.get_unscaled()
+    assert isinstance(result, np.memmap)
+    assert not result.flags.writeable
+    assert_array_equal(result, data.T)
+
+
+def test_transpose_invalid_order():
+    proxy = ArrayProxy(BytesIO(), ((2, 3), np.int16))
+    proxy.order = 'unsupported'
+    with pytest.raises(ValueError, match='C or F'):
+        proxy.T
+
+
 def test_get_obj_dtype():
     # Check get_obj_dtype(obj) returns same result as array(obj).dtype
     bio = BytesIO()

@@ -30,6 +30,7 @@ programs (e.g., example4d+orig'[0]').
 import os
 import re
 from copy import deepcopy
+from typing import Never
 
 import numpy as np
 
@@ -244,6 +245,11 @@ class AFNIArrayProxy(ArrayProxy):
     @property
     def scaling(self):
         return self._scaling
+
+    @property
+    def T(self) -> Never:
+        """Raise for AFNI proxies, which can use volume-specific scaling."""
+        raise NotImplementedError('Convert the AFNI proxy to an array before transposing')
 
     def _get_scaled(self, dtype, slicer):
         raw_data = self._get_unscaled(slicer=slicer)

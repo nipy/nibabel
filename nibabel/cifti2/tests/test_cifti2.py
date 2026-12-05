@@ -418,6 +418,23 @@ def test_underscoring():
         assert ci.cifti2._underscore(camel) == underscored
 
 
+def test_transposed_proxy_roundtrip():
+    data = np.arange(6, dtype=np.float32).reshape((2, 3))
+    scalar = ci.ScalarAxis(['first', 'second'])
+    brain = ci.BrainModelAxis.from_surface([0, 1, 2], 3, name='CortexLeft')
+    image = ci.Cifti2Image(data, header=(scalar, brain))
+    loaded = ci.Cifti2Image.from_bytes(image.to_bytes())
+
+    transposed = loaded.dataobj.T
+    assert transposed.is_proxy
+    swapped = ci.Cifti2Image(transposed, header=(brain, scalar))
+    assert not swapped.in_memory
+    reloaded = ci.Cifti2Image.from_bytes(swapped.to_bytes())
+    assert reloaded.header.get_axis(0) == brain
+    assert reloaded.header.get_axis(1) == scalar
+    np.testing.assert_array_equal(reloaded.get_fdata(), data.T)
+
+
 class TestCifti2ImageAPI(_TDA, SerializeMixin, DtypeOverrideMixin):
     """Basic validation for Cifti2Image instances"""
 
