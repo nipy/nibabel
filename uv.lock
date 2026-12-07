@@ -691,6 +691,18 @@ wheels = [
 ]
 
 [[package]]
+name = "csa-header"
+version = "2.6.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pydicom" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/45/fd/8fa87c397665bb1f6a5f20b1ff2e6e07a7d3eec5115b58b33ef8b7eb8a76/csa_header-2.6.0.tar.gz", hash = "sha256:27060a8e9bc66a87223dd4dec4c0962f1f8dec63313da5442e1936b061a2d93b", size = 186883, upload-time = "2026-12-07T15:13:06.154Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/03/70/06e20fcf28811e7029c81940ed29d1477870d61fb95c61eb9a30592af78e/csa_header-2.6.0-py3-none-any.whl", hash = "sha256:9c193a92e6e317b2a98e5520907c2c4c708a0ea2ff536f5f8b6df45cdc6c9a3c", size = 38719, upload-time = "2026-12-07T15:13:05.062Z" },
+]
+
+[[package]]
 name = "cycler"
 version = "0.12.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1505,6 +1517,7 @@ dependencies = [
 [package.optional-dependencies]
 all = [
     { name = "backports-zstd", marker = "python_full_version < '3.14'" },
+    { name = "csa-header" },
     { name = "h5py" },
     { name = "indexed-gzip" },
     { name = "pillow" },
@@ -1513,9 +1526,11 @@ all = [
     { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
 dicom = [
+    { name = "csa-header" },
     { name = "pydicom" },
 ]
 dicomfs = [
+    { name = "csa-header" },
     { name = "pillow" },
     { name = "pydicom" },
 ]
@@ -1575,6 +1590,9 @@ requires-dist = [
     { name = "backports-zstd", marker = "python_full_version < '3.14' and extra == 'all'", specifier = ">=1.1" },
     { name = "backports-zstd", marker = "python_full_version < '3.14' and extra == 'zstd'", specifier = ">=1.1" },
     { name = "coverage", extras = ["toml"], marker = "extra == 'test'", specifier = ">=7.2" },
+    { name = "csa-header", marker = "extra == 'all'", specifier = ">=2.6.0" },
+    { name = "csa-header", marker = "extra == 'dicom'", specifier = ">=2.6.0" },
+    { name = "csa-header", marker = "extra == 'dicomfs'", specifier = ">=2.6.0" },
     { name = "h5py", marker = "extra == 'all'", specifier = ">=3.11" },
     { name = "h5py", marker = "extra == 'minc2'", specifier = ">=3.11" },
     { name = "importlib-resources", marker = "python_full_version < '3.12'", specifier = ">=5.12" },
