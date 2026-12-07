@@ -504,7 +504,9 @@ def write_annot(filepath, labels, ctab, names, fill_ctab=True):
     filepath : str
         Path to annotation file to be written
     labels : ndarray, shape (n_vertices,)
-        Annotation id at each vertex.
+        Zero-based row index into `ctab` for each vertex, or -1 for an
+        unlabeled vertex. Use `read_annot` with `orig_ids=False` to read
+        these row indices from an existing annotation.
     ctab : ndarray, shape (n_labels, 5)
         RGBT + label id colortable array.
     names : list of str
@@ -515,6 +517,12 @@ def write_annot(filepath, labels, ctab, names, fill_ctab=True):
         (n_labels, 4) or (n_labels, 5) - if the latter, the final column is
         ignored.
     """
+    labels = np.asarray(labels)
+    if np.any((labels < -1) | (labels >= ctab.shape[0])):
+        raise ValueError(
+            'labels must be zero-based row indices into ctab or -1 for unlabeled vertices'
+        )
+
     with open(filepath, 'wb') as fobj:
         dt = _ANNOT_DT
         vnum = len(labels)
