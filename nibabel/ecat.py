@@ -1015,9 +1015,5 @@ class EcatImage(SpatialImage):
     def from_image(klass, img):
         raise NotImplementedError('Ecat images can only be generated from file objects')
 
-    @classmethod
-    def load(klass, filespec):
-        return klass.from_filename(filespec)
 
-
-load = EcatImage.load
+load = EcatImage.from_filename
