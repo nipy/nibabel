@@ -303,7 +303,7 @@ class FileBasedImage:
         self.file_map = self.filespec_to_file_map(filename)
         self.to_file_map(**kwargs)
 
-    def to_file_map(self, file_map: FileMap | None = None, **kwargs) -> None:
+    def to_file_map(self, file_map: FileMap | None = None) -> None:
         raise NotImplementedError
 
     @classmethod
