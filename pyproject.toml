@@ -61,13 +61,13 @@ viewers = ["matplotlib >=3.9"]
 zstd = ["backports.zstd >=1.1; python_version<'3.14'"]
 # Test dependencies, to allow testing an installed package
 test = [
-  "pytest >=8",
-  "pytest-doctestplus >=1.4",
-  "pytest-cov >=6",
-  "pytest-httpserver >=1.0.7",
-  "pytest-xdist >=3.5",
-  "pytest-run-parallel >=0.8.2",
-  "coverage[toml]>=7.2",
+  "pytest>=8.4.2",
+  "pytest-doctestplus>=1.7.1",
+  "pytest-cov>=7.1",
+  "pytest-httpserver>=1.2.1",
+  "pytest-xdist>=3.8",
+  "pytest-run-parallel>=0.10",
+  "coverage>=7.18",
 ]
 # Development dependencies; transferred to dependency-groups, here to avoid
 # breaking existing users of these extras.
@@ -79,26 +79,25 @@ typing = []
 
 [dependency-groups]
 dev = [
-  "pre-commit>=4.5.1",
-  "pre-commit-uv>=4.2.1",
-  "tox>=4.48.1",
-  "tox-uv>=1.33.1",
+  "pre-commit>=4.7",
+  "pre-commit-uv>=4.4.4",
+  "tox>=4.67.21",
+  "tox-uv>=1.37.12",
 ]
 doc = [
-  "sphinx >=7.4",
-  "pydata-sphinx-theme >= 0.17.0",
-  "sphinx-design <= 0.7.0",
-  "sphinx-copybutton >= 0.5.2",
-  "matplotlib>=3.5",
-  "numpydoc >=1.9",
-  "texext >=0.6.8",
-  "tomli >=2.3; python_version < '3.11'",
+  "sphinx>=9.0.4",
+  "pydata-sphinx-theme>=0.24",
+  "sphinx-design>=0.8",
+  "sphinx-copybutton>=0.5.2",
+  "matplotlib>=3.9",
+  "numpydoc>=1.11",
+  "texext>=0.6.8",
 ]
 typecheck = [
-  "mypy >=1.15",
+  "mypy>=2.4.1",
   "nibabel[all]",
   # Easier than including a bunch of unnecessary deps
-  "pytest >=8",
+  "pytest>=9.2",
   "types-pillow>=10.2.0.20240822",
 ]
 # Replaced by pre-commit
