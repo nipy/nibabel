@@ -1605,7 +1605,7 @@ requires-dist = [
     { name = "scipy", marker = "extra == 'spm'", specifier = ">=1.13" },
     { name = "typing-extensions", marker = "python_full_version < '3.13'", specifier = ">=4.6" },
 ]
-provides-extras = ["all", "dev", "dicom", "dicomfs", "doc", "doctest", "indexed-gzip", "minc2", "spm", "style", "test", "typing", "viewers", "zstd"]
+provides-extras = ["all", "dicom", "dicomfs", "indexed-gzip", "minc2", "spm", "test", "viewers", "zstd"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -1623,7 +1623,6 @@ doc = [
     { name = "sphinx-design", specifier = ">=0.8" },
     { name = "texext", specifier = ">=0.6.8" },
 ]
-style = []
 typecheck = [
     { name = "mypy", specifier = ">=2.4.1" },
     { name = "nibabel", extras = ["all"] },
