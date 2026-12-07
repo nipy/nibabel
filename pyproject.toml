@@ -9,11 +9,11 @@ authors = [{ name = "NiBabel developers", email = "neuroimaging@python.org" }]
 maintainers = [{ name = "Christopher Markiewicz" }]
 readme = "README.rst"
 license = "MIT"
+# Support: every non-EOL CPython; core scientific packages on SPEC 0 + 1 year
 requires-python = ">=3.11"
 dependencies = [
   "numpy >=2.0",
   "packaging >=20",
-  "importlib_resources >=5.12; python_version < '3.12'",
   "typing_extensions >=4.6; python_version < '3.13'",
 ]
 classifiers = [
@@ -56,7 +56,7 @@ indexed_gzip = ["indexed_gzip >=1.9.1"]
 dicom = ["pydicom >=2.3", "csa_header >=2.6.0"]
 dicomfs = ["nibabel[dicom]", "pillow >=10.2"]
 minc2 = ["h5py >=3.11"]
-spm = ["scipy >=1.12"]
+spm = ["scipy >=1.13"]
 viewers = ["matplotlib >=3.9"]
 zstd = ["backports.zstd >=1.1; python_version<'3.14'"]
 # Test dependencies, to allow testing an installed package
