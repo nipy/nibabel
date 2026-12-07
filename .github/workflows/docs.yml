@@ -22,34 +22,29 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: ['ubuntu-slim']
-        python-version: ['3.14']
+    runs-on: ubuntu-slim
+    permissions:
+      contents: write
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - name: Setup uv and Python ${{ matrix.python-version }}
+      - name: Setup uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: ${{ matrix.python-version }}
-          activate-environment: true
           enable-cache: false
-      - name: Display Python version
-        run: python -c "import sys; print(sys.version)"
       - name: Install tox
-        run: uv tool install -v tox --with=tox-uv-bare
+        run: uv tool install -v tox --with=tox-uv
       - name: Setup tox environment
         run: tox run -vv --notest -e docs
       - name: Build docs
-        run: tox -v --skip-pkg-install -e docs
+        run: tox run -v --skip-pkg-install -e docs
       - name: Push to gh-pages
         uses: peaceiris/actions-gh-pages@84c30a85c19949d7eee79c4ff27748b70285e453 # v4.1.0
         if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags'))

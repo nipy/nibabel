@@ -36,36 +36,27 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest, ubuntu-latest]
-        python-version:
-          # Bump to latest version that we can install `[all]` on.
-          - '3.14t'
+        env: [py314t-threaded]
 
     env:
-      MODE: threaded
+      TOX_ENV: ${{ matrix.env }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           persist-credentials: false
-      - name: Install the latest version of uv
+      - name: Setup uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - name: Setup python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ matrix.python-version }}
-          activate-environment: true
-      - name: Display Python version
-        run: python -c "import sys; print(sys.version)"
       - name: Install tox
-        run: uv tool install -v tox --with=tox-uv --with=tox-gh-actions
+        run: uv tool install -v tox --with=tox-uv
       - name: Show tox config
-        run: tox c
+        run: tox c -e "$TOX_ENV"
       - name: Setup test suite
-        run: tox run -vv --notest --list-dependencies
+        run: tox run -vv --notest --list-dependencies -e "$TOX_ENV"
       - name: Run test suite
         id: pre
-        run: tox -v --skip-pkg-install --exit-and-dump-after 1200
+        run: tox run -v --skip-pkg-install --exit-and-dump-after 1200 -e "$TOX_ENV"
       - name: Create issue
         # Workflows triggered by schedule only notify the workflow creator
         # So let's open an issue to make sure this is visible to all
