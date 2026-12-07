@@ -73,7 +73,8 @@ class ArrayLike(ty.Protocol):
     access to shape, ndim and slicing.
     """
 
-    shape: tuple[int, ...]
+    @property
+    def shape(self) -> tuple[int, ...]: ...
 
     @property
     def ndim(self) -> int: ...
