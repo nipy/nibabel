@@ -159,10 +159,14 @@ class MGHHeader(LabeledWrapStruct, SpatialHeader):
         return obj
 
     @classmethod
-    def from_fileobj(klass, fileobj, check=True):
+    def from_fileobj(klass, fileobj, endianness=None, check=True):
         """
         classmethod for loading a MGH fileobject
+
+        MGH files are big-endian, so `endianness` must be None or big-endian.
         """
+        if endianness is not None and endian_codes[endianness] != '>':
+            raise ValueError('MGH files are big-endian')
         # We need the following hack because MGH data stores header information
         # after the data chunk too. We read the header initially, deduce the
         # dimensions from the header, skip over and then read the footer

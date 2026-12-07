@@ -414,6 +414,19 @@ class TestMGHHeader(tws._TestLabeledWrapStruct):
         assert hdr2.endianness == '>'
         assert hdr2.binaryblock == hdr.binaryblock
 
+    def test_from_fileobj_endianness(self):
+        # MGH files are always big-endian
+        hdr = self.header_class()
+        str_io = io.BytesIO()
+        hdr.write_to(str_io)
+        for endianness in (None, '>', 'big'):
+            str_io.seek(0)
+            hdr2 = self.header_class.from_fileobj(str_io, endianness, True)
+            assert hdr2.binaryblock == hdr.binaryblock
+        str_io.seek(0)
+        with pytest.raises(ValueError, match='big-endian'):
+            self.header_class.from_fileobj(str_io, '<')
+
     def test_endian_guess(self):
         # Check guesses of endian
         eh = self.header_class()
