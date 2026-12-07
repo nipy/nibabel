@@ -231,3 +231,149 @@ only-binary = ["numpy", "scipy", "h5py"]
 
 [tool.check-wheel-contents]
 ignore = ['W002']
+
+[tool.tox]
+# Floors repeat those of the `dev` dependency group
+requires = ["tox>=4.67.21", "tox-uv>=1.37.12"]
+env_list = [
+  "py311-full",
+  "py312-full",
+  "py313-full",
+  "py314-full",
+  "py315-full",
+  "py315t-full",
+  # No optional dependencies
+  "py311-none",
+  # Minimum Python with minimum dependencies
+  "min",
+  "doctest",
+  "typecheck",
+]
+skip_missing_interpreters = true
+# Nightly wheels; run with `tox run -m pre`
+labels = { pre = ["py311-pre", "py312-pre", "py313-pre", "py314-pre", "py315-pre", "py315t-pre", "py315t-pre-threaded"] }
+
+[tool.tox.env_run_base]
+description = "Pytest with coverage"
+# Locked unless testing minimum or pre-release dependencies
+runner = { replace = "if", condition = "factor.pre or factor.min", then = "uv-venv-runner", else = "uv-venv-lock-runner" }
+pip_pre = { replace = "if", condition = "factor.pre", then = true, else = false }
+# The dev group (pre-commit, tox, ...) is not needed to run tests
+no_default_groups = true
+pass_env = [
+  # getpass.getuser() sources for Windows:
+  "LOGNAME",
+  "USER",
+  "LNAME",
+  "USERNAME",
+  # Environment variables we check for
+  "NIPY_EXTRA_TESTS",
+  # Pass user color preferences through
+  "PY_COLORS",
+  "FORCE_COLOR",
+  "NO_COLOR",
+  "CLICOLOR",
+  "CLICOLOR_FORCE",
+]
+extras = [
+  "test",
+  { replace = "if", condition = "not factor.none", then = ["dicomfs", "zstd"], extend = true },
+  # Indexed gzip wheels are not available for 3.15 yet
+  { replace = "if", condition = "(factor.full or factor.pre or factor.min) and not (factor.py315 or factor.py315t)", then = ["indexed_gzip"], extend = true },
+  # Matplotlib/scipy have wheels for everything except win32 (x86)
+  { replace = "if", condition = "(factor.full or factor.pre or factor.min) and not factor.x86", then = ["viewers", "spm"], extend = true },
+  # No 3.15 or win32 wheels for: h5py
+  { replace = "if", condition = "(factor.full or factor.pre or factor.min) and not (factor.x86 or factor.py315 or factor.py315t)", then = ["minc2"], extend = true },
+]
+deps = [
+  { replace = "if", condition = "factor.pre", then = ["pydicom @ git+https://github.com/pydicom/pydicom.git@main"], extend = true },
+]
+commands = [
+  [
+    "pytest",
+    "--doctest-modules",
+    "--doctest-plus",
+    "--cov",
+    "nibabel",
+    "--cov-report",
+    "xml:cov.xml",
+    "--junitxml",
+    "test-results.xml",
+    "--durations=20",
+    "--durations-min=1.0",
+    "--pyargs",
+    "nibabel",
+    { replace = "posargs", default = ["-n", "auto"], extend = true },
+  ],
+]
+
+[tool.tox.env_run_base.set_env]
+# Empty is ignored; without free threading, Python exits on PYTHON_GIL=0
+PYTHON_GIL = { replace = "if", condition = "factor.py314t or factor.py315t", then = "{env:PYTHON_GIL:0}", else = "" }
+UV_INDEX = { replace = "if", condition = "factor.pre", then = "https://pypi.anaconda.org/scientific-python-nightly-wheels/simple", else = "{env:UV_INDEX:}" }
+UV_INDEX_STRATEGY = { replace = "if", condition = "factor.pre", then = "unsafe-best-match", else = "{env:UV_INDEX_STRATEGY:first-index}" } # uv rejects ""
+
+[tool.tox.env.min]
+base_python = ["py311"]
+uv_resolution = "lowest-direct"
+
+# Environments outside env_list need their own tables for `tox run -e`
+# win32 (x86) builds; run on Windows in CI
+[tool.tox.env.py311-full-x86]
+[tool.tox.env.py315-full-x86]
+[tool.tox.env.py315t-full-x86]
+
+# Pre-release dependencies
+[tool.tox.env.py311-pre]
+[tool.tox.env.py312-pre]
+[tool.tox.env.py313-pre]
+[tool.tox.env.py314-pre]
+[tool.tox.env.py315-pre]
+[tool.tox.env.py315t-pre]
+
+# Multithreaded tests on free-threaded Python
+# Note: Slow and resource intensive, best left to CI
+[tool.tox.env.py314t-threaded]
+description = "Pytest with coverage with free threaded python"
+extras = ["all", "test"]
+set_env = [{ replace = "ref", of = ["tool", "tox", "env_run_base", "set_env"] }, { PYTEST_RUN_PARALLEL_VERBOSE = "1" }]
+commands = [
+  [
+    "pytest",
+    "-ra",
+    "--strict-config",
+    "--strict-markers",
+    "--showlocals",
+    "--capture=no",
+    "--parallel-threads",
+    "16",
+    "nibabel",
+  ],
+]
+
+[tool.tox.env.py315t-pre-threaded]
+description = { replace = "ref", env = "py314t-threaded", key = "description" }
+# Not a ref to py314t-threaded's set_env, which resolves without the pre factor
+set_env = [{ replace = "ref", of = ["tool", "tox", "env_run_base", "set_env"] }, { PYTEST_RUN_PARALLEL_VERBOSE = "1" }]
+commands = { replace = "ref", env = "py314t-threaded", key = "commands" }
+
+[tool.tox.env.docs]
+description = "Build documentation site"
+base_python = ["py314"]
+allowlist_externals = ["make"]
+dependency_groups = ["doc"]
+commands = [["make", "-C", "doc", "html"]]
+
+[tool.tox.env.doctest]
+description = "Run doctests in documentation site"
+base_python = ["py314"]
+allowlist_externals = ["make"]
+extras = ["test"]
+dependency_groups = ["doc"]
+commands = [["make", "-C", "doc", "doctest"]]
+
+[tool.tox.env.typecheck]
+description = "Check type consistency"
+base_python = ["py314"]
+dependency_groups = ["typecheck"]
+commands = [["mypy", "nibabel"]]
