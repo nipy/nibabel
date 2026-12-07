@@ -198,7 +198,7 @@ class FileBasedImage:
     def header(self) -> FileBasedHeader:
         return self._header
 
-    def __getitem__(self, key) -> None:
+    def __getitem__(self, key, /) -> None:
         """No slicing or dictionary interface for images"""
         raise TypeError('Cannot slice image objects.')
 

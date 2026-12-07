@@ -538,7 +538,7 @@ class FrameFilter:
         """Returns true if the filter should be applied to a dataset"""
         return True
 
-    def keep(self, frame_data) -> bool:
+    def keep(self, frame_data, /) -> bool:
         """Return true if the frame should be kept"""
         raise NotImplementedError
 
