@@ -777,7 +777,7 @@ class EcatImage(SpatialImage):
             meta data for this image format
         subheader : EcatSubHeader
             Metadata for each frame in the image.
-        mlist : ndarray
+        mlist : (N, 4) ndarray
             Matrix list giving the offset and order of each frame in the file.
         extra : None or mapping, optional
             metadata associated with this image that cannot be
