@@ -9,9 +9,12 @@ import re
 from collections import OrderedDict
 
 ASCCONV_RE = re.compile(
-    r'### ASCCONV BEGIN((?:\s*[^=\s]+=[^=\s]+)*) ###\n(.*?)\n### ASCCONV END ###',
+    r'### ASCCONV BEGIN((?:\s+[^=\s]+=[^=\s]+)*) ###\n(.*?)\n### ASCCONV END ###',
     flags=re.MULTILINE | re.DOTALL,
 )
+
+# Assignment to an integer attribute, as in ``sComment.0 = 0x55``
+TERMINAL_DIGIT_RE = re.compile(r'^([^=\n]*)\.(\d+)(\s*=)', flags=re.MULTILINE)
 
 
 class AscconvParseError(Exception):
@@ -200,16 +203,24 @@ def parse_ascconv(ascconv_str, str_delim='"'):
     AsconvParseError
         A line of the ASCCONV section could not be parsed.
     """
-    attrs, content = ASCCONV_RE.match(ascconv_str).groups()
+    match = ASCCONV_RE.search(ascconv_str)
+    if match is None:
+        raise AscconvParseError('No ASCCONV section found')
+    attrs, content = match.groups()
     attrs = OrderedDict(tuple(x.split('=')) for x in attrs.split())
     # Normalize string start / end markers to something Python understands
     content = content.replace(str_delim, '"""').replace('\\', '\\\\')
+    # Integer attributes are not valid Python, turn them into subscripts
+    content = TERMINAL_DIGIT_RE.sub(r'\1[\2]\3', content)
     # Use Python's own parser to parse modified ASCCONV assignments
     tree = ast.parse(content)
 
     prot_dict = OrderedDict()
     for assign in tree.body:
-        atoms = assign2atoms(assign)
+        atoms = list(assign2atoms(assign))
+        # Lines such as ``alFree.__attribute__.size = 64`` describe an array, not a value
+        if any(atom.obj_id == '__attribute__' for atom in atoms):
+            continue
         obj_to_index, key = obj_from_atoms(atoms, prot_dict)
         obj_to_index[key] = _get_value(assign)
 
