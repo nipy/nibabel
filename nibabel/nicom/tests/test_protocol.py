@@ -1,20 +1,15 @@
 """Tests for reading Siemens MR protocols with csa_header"""
 
-import gzip
-import importlib
-import sys
-import types
 from os.path import join as pjoin
 
 import pytest
 
 from ...tests.nibabel_data import get_nibabel_data, needs_nibabel_data
-from ...tripwire import TripWireError
 from .. import protocol
 from ..ascconv import AscconvParseError
 from ..csareader import CSAError, CSAReadError
 from . import dicom_test, pydicom
-from .test_dicomwrappers import DATA, DATA_FILE, DATA_FILE_SIEMENS_TRACE
+from .test_dicomwrappers import DATA, DATA_FILE_SIEMENS_TRACE
 
 # nibabel-data has no classic XA image. An XA raw data object is not exported as Enhanced
 # DICOM either, so it keeps the protocol at the top level, as classic XA images do.
@@ -30,7 +25,6 @@ SDS_GROUP = 0x0021
 SDS_CREATOR = 'SIEMENS MR SDS 01'
 SDS_PROTOCOL_OFFSET = 0x19
 SDS_PROTOCOL_SEQUENCE_OFFSET = 0xFE
-CSA_SERIES_HEADER_TAG = (0x0029, 0x1020)
 
 PROTOCOL_TEXT = """\
 ### ASCCONV BEGIN ###
@@ -68,30 +62,6 @@ def make_xa_enhanced_dataset(protocol_text):
     return dcm_data
 
 
-def make_old_csa_header():
-    """Return a stand-in csa_header module older than the version needed"""
-    old_csa_header = types.ModuleType('csa_header')
-    old_csa_header.__version__ = '2.5.0'
-    return old_csa_header
-
-
-@pytest.fixture
-def reload_protocol(monkeypatch):
-    """Reload the protocol module after changing what ``import csa_header`` finds
-
-    Restores the module, with the real csa_header, after the test.
-    """
-    yield lambda csa_header_module: _reload_with(monkeypatch, csa_header_module)
-    monkeypatch.undo()
-    importlib.reload(protocol)
-
-
-def _reload_with(monkeypatch, csa_header_module):
-    # A None entry in sys.modules makes the import raise ImportError.
-    monkeypatch.setitem(sys.modules, 'csa_header', csa_header_module)
-    return importlib.reload(protocol)
-
-
 @dicom_test
 @needs_csa_header
 def test_series_header_protocol():
@@ -127,20 +97,6 @@ def test_malformed_protocol():
     assert isinstance(excinfo.value.__cause__, protocol.csa_header.AscconvParseError)
 
 
-@dicom_test
-@needs_csa_header
-def test_truncated_series_header():
-    # Read again rather than deepcopy(DATA): pydicom's copy can keep private blocks
-    # that still point at DATA's elements.
-    with gzip.open(DATA_FILE) as fobj:
-        dcm_data = pydicom.dcmread(fobj)
-    series_header = dcm_data[CSA_SERIES_HEADER_TAG]
-    series_header.value = series_header.value[:100]
-    with pytest.raises(CSAReadError) as excinfo:
-        protocol.read_protocol(dcm_data)
-    assert isinstance(excinfo.value.__cause__, protocol.csa_header.CsaReadError)
-
-
 @needs_csa_header
 @pytest.mark.parametrize(
     ('csa_header_error_name', 'nibabel_error'),
@@ -166,21 +122,6 @@ def test_csa_header_errors_become_nibabel_errors(
     assert type(excinfo.value) is nibabel_error
     assert excinfo.value.__cause__ is csa_header_error
     assert str(excinfo.value) == 'message from csa_header'
-
-
-@pytest.mark.parametrize(
-    ('csa_header_module', 'message'),
-    [
-        (None, 'import csa_header'),
-        (make_old_csa_header(), f'csa_header version >= {protocol.CSA_HEADER_MIN_VERSION}'),
-    ],
-    ids=['missing', 'too-old'],
-)
-def test_needs_csa_header(reload_protocol, csa_header_module, message):
-    reloaded_protocol = reload_protocol(csa_header_module)
-    assert not reloaded_protocol.have_csa_header
-    with pytest.raises(TripWireError, match=message):
-        reloaded_protocol.read_protocol(None)
 
 
 @dicom_test

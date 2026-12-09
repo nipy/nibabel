@@ -57,13 +57,11 @@ def read_protocol(dcm_data: pydicom.Dataset) -> dict[str, ty.Any] | None:
     CSAError
         If csa_header raises any other of its errors
     """
-    # Looked up outside the try block: without csa_header, this raises its
-    # TripWireError, which the except clauses below would raise again.
+    # Without csa_header, this raises TripWireError here rather than in the except clauses
     read_csa_header_protocol = csa_header.read_protocol
     try:
         return read_csa_header_protocol(dcm_data)
-    # Most specific first: AscconvParseError subclasses CsaReadError, which
-    # subclasses CsaError, the base of every error csa_header raises.
+    # Most specific first: each of these csa_header errors subclasses the next
     except csa_header.AscconvParseError as err:
         raise AscconvParseError(str(err)) from err
     except csa_header.CsaReadError as err:
