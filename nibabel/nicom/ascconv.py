@@ -9,7 +9,7 @@ import re
 from collections import OrderedDict
 
 ASCCONV_RE = re.compile(
-    r'### ASCCONV BEGIN((?:\s*[^=\s]+=[^=\s]+)*) ###\n(.*?)\n### ASCCONV END ###',
+    r'### ASCCONV BEGIN((?:\s+[^=\s]+=[^=\s]+)*) ###\n(.*?)\n### ASCCONV END ###',
     flags=re.MULTILINE | re.DOTALL,
 )
 
@@ -217,7 +217,10 @@ def parse_ascconv(ascconv_str, str_delim='"'):
 
     prot_dict = OrderedDict()
     for assign in tree.body:
-        atoms = assign2atoms(assign)
+        atoms = list(assign2atoms(assign))
+        # Lines such as ``alFree.__attribute__.size = 64`` describe an array, not a value
+        if any(atom.obj_id == '__attribute__' for atom in atoms):
+            continue
         obj_to_index, key = obj_from_atoms(atoms, prot_dict)
         obj_to_index[key] = _get_value(assign)
 

@@ -1,5 +1,6 @@
 """Testing Siemens "ASCCONV" parser"""
 
+import time
 from collections import OrderedDict
 from os.path import dirname
 from os.path import join as pjoin
@@ -87,6 +88,30 @@ def test_ascconv_integer_attributes():
     # Values to the right of the assignment are left alone
     assert diffusion['dThickness'] == -8.109375
     assert diffusion['tName'] == 'a.1 = b'
+
+
+def test_ascconv_skips_attribute_lines():
+    # Protocols from VD13 on describe some arrays with an ``__attribute__``
+    # step, which would otherwise turn the array into a dict
+    in_str = (
+        '### ASCCONV BEGIN ###\n'
+        'sWipMemBlock.alFree.__attribute__.size = 64\n'
+        'sWipMemBlock.alFree[0] = 2\n'
+        'sWipMemBlock.alFree[1] = 3\n'
+        '### ASCCONV END ###'
+    )
+    ascconv_dict, _ = ascconv.parse_ascconv(in_str, '"')
+    assert ascconv_dict['sWipMemBlock']['alFree'] == [2, 3]
+
+
+def test_ascconv_malformed_begin_line_fails_fast():
+    # A BEGIN line that is not closed must fail without catastrophic
+    # backtracking; this took about 12 s with ``\s*`` in ASCCONV_RE
+    in_str = '### ASCCONV BEGIN ' + 'a=bb' * 26 + ' x\n### ASCCONV END ###'
+    start = time.perf_counter()
+    with pytest.raises(ascconv.AscconvParseError):
+        ascconv.parse_ascconv(in_str, '"')
+    assert time.perf_counter() - start < 1
 
 
 @dicom_test
