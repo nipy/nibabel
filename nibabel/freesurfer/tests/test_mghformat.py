@@ -18,6 +18,7 @@ from numpy.testing import assert_almost_equal, assert_array_almost_equal, assert
 
 from ... import imageglobals
 from ...fileholders import FileHolder
+from ...nifti1 import Nifti1Image
 from ...openers import ImageOpener
 from ...spatialimages import HeaderDataError
 from ...testing import data_path
@@ -120,6 +121,32 @@ def test_write_mgh():
     assert_array_almost_equal(h.get_vox2ras(), v2r)
     # data
     assert_almost_equal(dat, v, 7)
+
+
+@pytest.mark.thread_unsafe
+@pytest.mark.parametrize('shape', [(5, 4, 3, 1), (5, 1, 1, 1)])
+def test_write_single_frame_4d_mgh(shape):
+    # A trailing frame axis of length 1 is not stored in the header shape,
+    # but 4D data with a single frame should still be saved
+    v = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+    img = MGHImage(v, v2r)
+    with InTemporaryDirectory():
+        save(img, 'tmpsave.mgz')
+        mgz = load('tmpsave.mgz')
+        h = mgz.header
+        dat = mgz.get_fdata()
+        del mgz
+    assert np.array_equal(h['dims'], shape)
+    assert_array_equal(dat, v[..., 0])
+
+    # A single-volume 4D NIfTI image is converted on save
+    nii = Nifti1Image(v, v2r)
+    with InTemporaryDirectory():
+        save(nii, 'tmpsave.mgz')
+        mgz = load('tmpsave.mgz')
+        dat = mgz.get_fdata()
+        del mgz
+    assert_array_equal(dat, v[..., 0])
 
 
 @pytest.mark.thread_unsafe
