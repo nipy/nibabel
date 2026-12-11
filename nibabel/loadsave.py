@@ -17,7 +17,7 @@ import numpy as np
 
 from .arrayproxy import is_proxy
 from .deprecated import deprecate_with_version
-from .filebasedimages import ImageFileError
+from .filebasedimages import ImageFileError, _preserve_write_scaling
 from .filename_parser import _stringify_path, splitext_addext
 from .imageclasses import all_image_classes
 from .openers import ImageOpener
@@ -159,6 +159,12 @@ def save(img: FileBasedImage, filename: FileSpec, **kwargs) -> None:
     Returns
     -------
     None
+
+    Raises
+    ------
+    HeaderTypeError
+        If a format conversion cannot store the image's explicitly set slope
+        or intercept.
     """
     filename = _stringify_path(filename)
 
@@ -205,6 +211,7 @@ def save(img: FileBasedImage, filename: FileSpec, **kwargs) -> None:
         else:
             raise err
 
+    _preserve_write_scaling(img, converted)
     converted.to_filename(filename, **kwargs)
 
 

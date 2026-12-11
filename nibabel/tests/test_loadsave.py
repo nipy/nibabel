@@ -212,3 +212,79 @@ def test_read_img_data_nifti():
                 assert_array_equal(exp_offset, read_img_data(img_back))
             # Delete stuff that might hold onto file references
             del img, img_back, data_back
+
+
+@pytest.mark.parametrize(
+    "image_class,target_class,suffix,module_name",
+    [
+        (Nifti1Image, Nifti1Pair, ".img", "nifti1"),
+        (Nifti1Pair, Nifti1Image, ".nii", "nifti1"),
+        (Nifti2Image, Nifti2Pair, ".hdr", "nifti2"),
+        (Nifti2Pair, Nifti2Image, ".nii.gz", "nifti2"),
+    ],
+)
+@pytest.mark.parametrize("generic_save", [False, True])
+def test_save_preserves_explicit_nifti_scaling(
+    tmp_path, image_class, target_class, suffix, module_name, generic_save
+):
+    from importlib import import_module
+
+    import nibabel as nib
+
+    data = np.arange(24, dtype=np.int16).reshape((2, 3, 4))
+    image = image_class(data, np.eye(4))
+    image.header.set_slope_inter(10, 2)
+    path = tmp_path / f"converted{suffix}"
+    save = nib.save if generic_save else import_module(f"nibabel.{module_name}").save
+
+    save(image, path)
+
+    result = nib.load(path)
+    assert type(result) is target_class
+    assert_array_equal(result.dataobj.get_unscaled(), data)
+    assert_array_equal(result.get_fdata(), data * 10 + 2)
+    assert image.header.get_slope_inter() == (10, 2)
+
+
+@pytest.mark.parametrize("module_name", ["analyze", "spm99analyze", "spm2analyze", "mgz"])
+def test_save_rejects_unrepresentable_scaling(tmp_path, module_name):
+    from importlib import import_module
+
+    import nibabel as nib
+
+    from ..spatialimages import HeaderTypeError
+
+    data = np.arange(24, dtype=np.int16).reshape((2, 3, 4))
+    image = nib.Nifti1Image(data, np.eye(4))
+    image.header.set_slope_inter(10, 2)
+    if module_name == "mgz":
+        save, filename = nib.save, tmp_path / "unsupported.mgz"
+    else:
+        save = import_module(f"nibabel.{module_name}").save
+        filename = tmp_path / "unsupported.img"
+
+    with pytest.raises(HeaderTypeError):
+        save(image, filename)
+
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("image_class", [Spm99AnalyzeImage, Spm2AnalyzeImage])
+def test_nifti_conversion_preserves_spm_slope(tmp_path, image_class):
+    import nibabel as nib
+
+    data = np.arange(24, dtype=np.int16).reshape((2, 3, 4))
+    image = image_class(data, np.eye(4))
+    image.header.set_slope_inter(10)
+
+    into_spm = tmp_path / "scaled.img"
+    image.to_filename(into_spm)
+    loaded = image_class.from_filename(into_spm)
+    into_nifti = tmp_path / "converted.nii"
+    nib.save(image, into_nifti)
+    assert_array_equal(nib.load(into_nifti).dataobj.get_unscaled(), data)
+    assert_array_equal(nib.load(into_nifti).get_fdata(), data * 10)
+    # Loaded images carry scaling on the proxy rather than the header.
+    # A later write must use those values exactly once.
+    nib.save(loaded, into_nifti)
+    np.testing.assert_allclose(nib.load(into_nifti).get_fdata(), data * 10, atol=0.002)
