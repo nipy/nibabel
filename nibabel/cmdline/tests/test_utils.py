@@ -188,6 +188,16 @@ bitpix         \
     assert display_diff(bogus_names, dict_values) == expected_output
 
 
+def test_get_data_diff_identical_pair():
+    a = np.array([0.0, 1.0])
+    b = np.array([0.0, 2.0])
+    assert get_data_diff([a, a.copy()]) == {}
+    diffs = get_data_diff([a, a.copy(), b])
+    assert diffs['DATA(diff 1:)'][1] is None
+    assert diffs['DATA(diff 1:)'][2]['abs'] == 1
+    assert diffs['DATA(diff 2:)'][2]['abs'] == 1
+
+
 def test_get_data_diff():
     #  testing for identical files specifically as md5 may vary by computer
     test_names = [pjoin(data_path, f) for f in ('standard.nii.gz', 'standard.nii.gz')]
