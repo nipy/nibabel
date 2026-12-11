@@ -89,7 +89,7 @@ class _Cifti2AsNiftiHeader(Nifti2Header):
     def may_contain_header(klass, binaryblock):
         if not super().may_contain_header(binaryblock):
             return False
-        hdr = klass(binaryblock=binaryblock[: klass.sizeof_hdr])
+        hdr = klass(binaryblock=binaryblock[: klass.sizeof_hdr], check=False)
         return klass._valid_intent_code(hdr.get_intent('code')[0])
 
     @staticmethod
@@ -103,20 +103,6 @@ class _Cifti2AsNiftiHeader(Nifti2Header):
         if fix:
             hdr['pixdim'][0] = 1
             rep.fix_msg = 'setting qfac to 1'
-        return hdr, rep
-
-    @staticmethod
-    def _chk_pixdims(hdr, fix=False):
-        rep = Report(HeaderDataError)
-        pixdims = hdr['pixdim']
-        spat_dims = pixdims[1:4]
-        if not np.any(spat_dims < 0):
-            return hdr, rep
-        rep.problem_level = 35
-        rep.problem_msg = 'pixdim[1,2,3] should be zero or positive'
-        if fix:
-            hdr['pixdim'][1:4] = np.abs(spat_dims)
-            rep.fix_msg = 'setting to abs of pixdim values'
         return hdr, rep
 
 
