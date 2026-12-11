@@ -775,10 +775,10 @@ class EcatImage(SpatialImage):
             world coords.
         header : None or header instance
             meta data for this image format
-        subheader : None or subheader instance
-            meta data for each sub-image for frame in the image
-        mlist : None or array
-            Matrix list array giving offset and order of data in file
+        subheader : EcatSubHeader
+            Metadata for each frame in the image.
+        mlist : (N, 4) ndarray
+            Matrix list giving the offset and order of each frame in the file.
         extra : None or mapping, optional
             metadata associated with this image that cannot be
             stored in header or subheader
