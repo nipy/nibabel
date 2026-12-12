@@ -124,6 +124,14 @@ def test_build_accepts_empty_elements_and_variable_lengths(operation):
     assert seq._data.dtype == np.float32
 
 
+def test_build_only_empty_elements_keeps_integer_indices():
+    seq = ArraySequence([np.empty((0, 3))])
+    assert len(seq) == 0
+    assert seq._offsets.dtype == seq._lengths.dtype == np.intp
+    # Copying used to fail because the empty indices were float64.
+    assert len(seq.copy()) == 0
+
+
 class TestArraySequence(unittest.TestCase):
     def test_creating_empty_arraysequence(self):
         check_empty_arr_seq(ArraySequence())
