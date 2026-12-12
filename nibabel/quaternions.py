@@ -507,4 +507,5 @@ def quat2angle_axis(quat, identity_thresh=None):
     if n < identity_thresh:
         # if vec is nearly 0,0,0, this is an identity rotation
         return 0.0, np.array([1.0, 0, 0])
-    return 2 * math.acos(w), vec / n
+    # The vector norm retains the half-angle sine even when w rounds to 1.
+    return 2 * math.atan2(n, w), vec / n
