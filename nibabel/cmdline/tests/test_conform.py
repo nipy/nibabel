@@ -39,11 +39,11 @@ def test_default(tmpdir):
 
 
 @needs_scipy
-def test_nondefault(tmpdir):
+@pytest.mark.parametrize('voxel_size', [(1, 2, 4), (0.75, 1.25, 2.5)])
+def test_nondefault(tmpdir, voxel_size):
     infile = get_test_data(fname='anatomical.nii')
     outfile = tmpdir / 'output.nii.gz'
     out_shape = (100, 100, 150)
-    voxel_size = (1, 2, 4)
     orientation = 'LAS'
     args = (
         f'{infile} {outfile} --out-shape {" ".join(map(str, out_shape))} '
