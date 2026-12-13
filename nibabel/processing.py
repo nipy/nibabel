@@ -24,7 +24,7 @@ from .optpkg import optional_package
 
 spnd = optional_package('scipy.ndimage')[0]
 
-from .affines import AffineError, append_diag, from_matvec, rescale_affine, to_matvec
+from .affines import AffineError, append_diag, from_matvec, rescale_affine, to_matvec, voxel_sizes
 from .imageclasses import spatial_axes_first
 from .nifti1 import Nifti1Image
 from .orientations import axcodes2ornt, io_orientation, ornt_transform
@@ -262,14 +262,11 @@ def smooth_image(
         Object having attributes ``dataobj``, ``affine``, ``header`` and
         ``shape``. If `out_class` is not None, ``img.__class__`` should be able
         to construct an image from data, affine and header.
-    fwhm : scalar or length 3 sequence
-        FWHM *in mm* over which to smooth.  The smoothing applies to the voxel
-        axes, not to the output axes, but is in millimeters.  The function
-        adjusts the FWHM to voxels using the voxel sizes calculated from the
-        affine. A scalar implies the same smoothing across the spatial
-        dimensions of the image, but 0 smoothing over any further dimensions
-        such as time.  A vector should be the same length as the number of
-        image dimensions.
+    fwhm : scalar or sequence
+        A scalar specifies the same FWHM in mm along each spatial voxel
+        axis and no smoothing along any other axis. A sequence specifies
+        one width per image dimension, in mm for spatial axes and in
+        samples for additional axes such as time.
     mode : str, optional
         Points outside the boundaries of the input are filled according
         to the given mode ('constant', 'nearest', 'reflect' or 'wrap').
@@ -297,16 +294,14 @@ def smooth_image(
     if out_class is None:
         out_class = img.__class__
     n_dim = len(img.shape)
-    # TODO: make sure time axis is last
     # Pad out fwhm from scalar, adding 0 for fourth etc (time etc) dimensions
     fwhm = np.asarray(fwhm)
     if fwhm.size == 1:
         fwhm_scalar = fwhm
         fwhm = np.zeros((n_dim,))
         fwhm[:3] = fwhm_scalar
-    # Voxel sizes
-    RZS = img.affine[:, :n_dim]
-    vox = np.sqrt(np.sum(RZS**2, 0))
+    # Axes beyond the spatial affine have unit spacing.
+    vox = voxel_sizes(adapt_affine(img.affine, n_dim))
     # Smoothing in terms of voxels
     vox_fwhm = fwhm / vox
     vox_sd = fwhm2sigma(vox_fwhm)
