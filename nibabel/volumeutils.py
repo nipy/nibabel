@@ -697,9 +697,11 @@ def array_to_file(
                 f'({int(both_mn)}-{int(both_mx)}); '
                 'change scaling or set nan2zero=False?'
             )
-    # Make sure non-nan output clipped to shared range
-    post_mn = np.max([post_mn, both_mn])
-    post_mx = np.min([post_mx, both_mx])
+    # Make sure non-nan output clipped to shared range.  Clip each bound into
+    # the range, so that scaled data lying wholly outside it end up at the
+    # nearest limit instead of being clipped to an out-of-range value
+    post_mn = np.clip(post_mn, both_mn, both_mx)
+    post_mx = np.clip(post_mx, both_mn, both_mx)
     in_cast = None if cast_in_dtype == in_dtype else cast_in_dtype
     return _write_data(
         data,

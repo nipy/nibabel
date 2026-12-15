@@ -639,6 +639,23 @@ def test_a2f_bad_scaling():
                 array_to_file(arr, fobj, np.int8, intercept=inter, divslope=slope)
 
 
+def test_a2f_scaled_range_outside_output_range():
+    # Scaled data lying wholly outside the output range clip to the nearest
+    # output limit, as when only part of the range is outside
+    fobj = BytesIO()
+    arr = np.array([0, 5, 200, 255], dtype=np.uint8)
+    back_arr = write_return(arr, fobj, np.uint8, intercept=1000)
+    assert_array_equal([0, 0, 0, 0], back_arr)
+    back_arr = write_return(arr, fobj, np.uint8, intercept=-1000)
+    assert_array_equal([255, 255, 255, 255], back_arr)
+    arr = np.array([-128, -5, 0, 127], dtype=np.int8)
+    back_arr = write_return(arr, fobj, np.int8, intercept=1000, divslope=0.5)
+    assert_array_equal([-128, -128, -128, -128], back_arr)
+    arr = np.array([0.0, 1.0, 2.0])
+    back_arr = write_return(arr, fobj, np.uint8, intercept=-1000, nan2zero=False)
+    assert_array_equal([255, 255, 255], back_arr)
+
+
 def test_a2f_nan2zero_range():
     # array_to_file should check if nan can be represented as zero
     # This comes about when the writer can't write the value (-intercept /
