@@ -17,6 +17,7 @@
    dicomreaders
    dicomwrappers
    dwiparams
+   protocol
    structreader
 """
 
