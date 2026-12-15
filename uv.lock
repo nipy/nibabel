@@ -1552,6 +1552,7 @@ zstd = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "nibabel", extra = ["test"] },
     { name = "pre-commit" },
     { name = "pre-commit-uv" },
     { name = "tox" },
@@ -1609,6 +1610,7 @@ provides-extras = ["all", "dicom", "dicomfs", "indexed-gzip", "minc2", "spm", "t
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "nibabel", extras = ["test"], editable = "." },
     { name = "pre-commit", specifier = ">=4.7" },
     { name = "pre-commit-uv", specifier = ">=4.4.4" },
     { name = "tox", specifier = ">=4.67.21" },
@@ -1625,7 +1627,7 @@ doc = [
 ]
 typecheck = [
     { name = "mypy", specifier = ">=2.4.1" },
-    { name = "nibabel", extras = ["all"] },
+    { name = "nibabel", extras = ["all"], editable = "." },
     { name = "pytest", specifier = ">=9.2" },
     { name = "types-pillow", specifier = ">=10.2.0.20240822" },
 ]
