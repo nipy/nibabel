@@ -6,6 +6,10 @@ on:
       - ci/build-docs
     tags:
       - '*'
+  pull_request:
+    branches:
+      - master
+      - 'maint/*'
   # Allow job to be triggered manually from GitHub interface
   workflow_dispatch:
 
@@ -27,8 +31,6 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-slim
-    permissions:
-      contents: write
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,9 +47,28 @@ jobs:
         run: tox run -vv --notest -e docs
       - name: Build docs
         run: tox run -v --skip-pkg-install -e docs
+      - name: Upload docs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-html
+          path: build/html
+          include-hidden-files: true
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-slim
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags'))
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download docs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: docs-html
+          path: build/html
       - name: Push to gh-pages
         uses: peaceiris/actions-gh-pages@84c30a85c19949d7eee79c4ff27748b70285e453 # v4.1.0
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags'))
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_dir: build/html
