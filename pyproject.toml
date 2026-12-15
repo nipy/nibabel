@@ -233,7 +233,7 @@ warn_unreachable = true
 enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
 
 [tool.codespell]
-skip = "*/data/*,./nibabel-data"
+skip = "*/data/*,./nibabel-data,uv.lock"
 ignore-words-list = "ans,te,ue,ist,nin,nd,ccompiler,ser"
 
 [tool.uv.pip]
