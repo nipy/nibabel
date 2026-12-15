@@ -28,12 +28,10 @@ concurrency:
 
 permissions:
   contents: read
-  issues: write
 
 jobs:
   test:
     runs-on: ${{ matrix.os }}
-    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
@@ -68,22 +66,30 @@ jobs:
       - name: Setup test suite
         run: tox run -vv --notest -e "$TOX_ENV"
       - name: Run test suite
-        id: pre
         run: tox run -v --skip-pkg-install --exit-and-dump-after 1200 -e "$TOX_ENV"
-      - name: Create issue
-        # Workflows triggered by schedule only notify the workflow creator
-        # So let's open an issue to make sure this is visible to all
-        if: ${{ steps.pre.outcome != 'success' }}
-        uses: JasonEtco/create-an-issue@1b14a70e4d8dc185e5cc76d3bec9eab20257b2c5 # v2.9.2
+
+  report:
+    needs: test
+    if: ${{ failure() }}
+    runs-on: ubuntu-slim
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      # Workflows triggered by schedule only notify the workflow creator
+      # So let's open an issue to make sure this is visible to all
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/workflows/workflow_failure.md
+          sparse-checkout-cone-mode: false
+      - uses: JasonEtco/create-an-issue@1b14a70e4d8dc185e5cc76d3bec9eab20257b2c5 # v2.9.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           run_id: ${{ github.run_id }}
           repository: ${{ github.repository }}
           workflow_name: PRE-RELEASE TESTS
         with:
-          filename: .github/workflow_failure.md
+          filename: .github/workflows/workflow_failure.md
           update_existing: true
           search_existing: open
-      - name: Return failure
-        if: ${{ steps.pre.outcome != 'success' }}
-        run: exit 1
