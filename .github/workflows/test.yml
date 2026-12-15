@@ -125,9 +125,9 @@ jobs:
         env: ['py311-full', 'py315-full', 'py315t-full']
         include:
           # 32-bit Python (Windows only)
-          - {os: windows-latest, python: '3.11', architecture: x86}
-          - {os: windows-latest, python: '3.15', architecture: x86}
-          - {os: windows-latest, python: '3.15t', architecture: x86}
+          - {os: windows-latest, env: 'py311-full-x86', python: '3.11', architecture: x86}
+          - {os: windows-latest, env: 'py315-full-x86', python: '3.15', architecture: x86}
+          - {os: windows-latest, env: 'py315t-full-x86', python: '3.15t', architecture: x86}
           # Full Python span, basic dependencies only, minimum dependencies
           - {os: ubuntu-latest, env: py312-full}
           - {os: ubuntu-latest, env: py313-full}
