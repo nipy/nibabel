@@ -538,7 +538,7 @@ class FrameFilter:
         """Returns true if the filter should be applied to a dataset"""
         return True
 
-    def keep(self, frame_data) -> bool:
+    def keep(self, frame_data, /) -> bool:
         """Return true if the frame should be kept"""
         raise NotImplementedError
 
@@ -924,7 +924,7 @@ class MultiframeWrapper(Wrapper):
         # Ensure values are float rather than Decimal
         return tuple(map(float, list(pix_space) + [zs]))
 
-    @property
+    @cached_property
     def image_position(self):
         if self._ipp is None:
             raise WrapperError('Not enough information for image_position_patient')

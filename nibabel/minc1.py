@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import typing as ty
 from numbers import Integral
 
 import numpy as np
@@ -17,6 +18,9 @@ import numpy as np
 from .externals.netcdf import netcdf_file
 from .fileslice import canonical_slicers
 from .spatialimages import SpatialHeader, SpatialImage
+
+if ty.TYPE_CHECKING:
+    from .filename_parser import ExtensionSpec
 
 _dt_dict = {
     ('b', 'unsigned'): np.uint8,
@@ -311,7 +315,7 @@ class Minc1Image(SpatialImage):
     header: MincHeader
     _meta_sniff_len: int = 4
     valid_exts: tuple[str, ...] = ('.mnc',)
-    files_types: tuple[tuple[str, str], ...] = (('image', '.mnc'),)
+    files_types: tuple[ExtensionSpec, ...] = (('image', '.mnc'),)
     _compressed_suffixes: tuple[str, ...] = ('.gz', '.bz2', '.zst')
 
     makeable = True

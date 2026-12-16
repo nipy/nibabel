@@ -168,8 +168,8 @@ class clear_and_catch_warnings(warnings.catch_warnings):
                 mod_reg.clear()
         return super().__enter__()
 
-    def __exit__(self, *exc_info):
-        super().__exit__(*exc_info)
+    def __exit__(self, exc_type=None, exc_val=None, exc_tb=None):
+        super().__exit__(exc_type, exc_val, exc_tb)
         for mod in self.modules:
             if hasattr(mod, '__warningregistry__'):
                 mod.__warningregistry__.clear()
