@@ -884,8 +884,8 @@ class GiftiImage(xml.XmlSerializable, SerializableImage):
         return header + super().to_xml(enc, **kwargs)
 
     # Avoid the indirection of going through to_file_map
-    def to_bytes(self, enc='utf-8', *, mode='strict'):
-        return self.to_xml(enc=enc, mode=mode)
+    def to_bytes(self, enc='utf-8', *, mode='strict', **kwargs):
+        return self.to_xml(enc=enc, mode=mode, **kwargs)
 
     to_bytes.__doc__ = SerializableImage.to_bytes.__doc__
 
