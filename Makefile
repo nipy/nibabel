@@ -254,7 +254,7 @@ venv-tests:
 tox-fresh:
 	# tox tests with fresh-installed virtualenvs.  Needs network.  And
 	# pytox, obviously.
-	tox -c tox.ini
+	tox
 
 tox-stale:
 	# tox tests with MB's already-installed virtualenvs (numpy and nose

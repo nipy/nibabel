@@ -27,7 +27,6 @@ concurrency:
 
 permissions:
   contents: read
-  issues: write
 
 jobs:
   multithreaded:
@@ -36,50 +35,49 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest, ubuntu-latest]
-        python-version:
-          # Bump to latest version that we can install `[all]` on.
-          - '3.14t'
+        env: [py314t-threaded]
 
     env:
-      MODE: threaded
+      TOX_ENV: ${{ matrix.env }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           persist-credentials: false
-      - name: Install the latest version of uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-      - name: Setup python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ matrix.python-version }}
-          activate-environment: true
-      - name: Display Python version
-        run: python -c "import sys; print(sys.version)"
+      - name: Setup uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Install tox
-        run: uv tool install -v tox --with=tox-uv --with=tox-gh-actions
+        run: uv tool install -v tox --with=tox-uv
       - name: Show tox config
-        run: tox c
+        run: tox c -e "$TOX_ENV"
       - name: Setup test suite
-        run: tox run -vv --notest --list-dependencies
+        run: tox run -vv --notest --list-dependencies -e "$TOX_ENV"
       - name: Run test suite
-        id: pre
-        run: tox -v --skip-pkg-install --exit-and-dump-after 1200
-      - name: Create issue
-        # Workflows triggered by schedule only notify the workflow creator
-        # So let's open an issue to make sure this is visible to all
-        if: ${{ steps.pre.outcome != 'success' }}
-        uses: JasonEtco/create-an-issue@1b14a70e4d8dc185e5cc76d3bec9eab20257b2c5 # v2.9.2
+        run: tox run -v --skip-pkg-install --exit-and-dump-after 1200 -e "$TOX_ENV"
+
+  report:
+    needs: multithreaded
+    if: ${{ failure() }}
+    runs-on: ubuntu-slim
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      # Workflows triggered by schedule only notify the workflow creator
+      # So let's open an issue to make sure this is visible to all
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/workflows/workflow_failure.md
+          sparse-checkout-cone-mode: false
+      - uses: JasonEtco/create-an-issue@1b14a70e4d8dc185e5cc76d3bec9eab20257b2c5 # v2.9.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           run_id: ${{ github.run_id }}
           repository: ${{ github.repository }}
           workflow_name: MULTI-THREADED TESTS
         with:
-          filename: .github/workflow_failure.md
+          filename: .github/workflows/workflow_failure.md
           update_existing: true
           search_existing: open
-      - name: Return failure
-        if: ${{ steps.pre.outcome != 'success' }}
-        run: exit 1

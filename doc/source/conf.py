@@ -19,13 +19,9 @@
 # serve to show the default.
 
 import os
+import tomllib
 from pathlib import Path
 from runpy import run_path
-
-try:
-    import tomllib
-except ImportError:
-    import tomli as tomllib
 
 # Check for external Sphinx extensions we depend on
 try:
@@ -49,10 +45,7 @@ except ImportError:
         'Need nibabel on Python PATH; consider "make htmldoc" from nibabel root directory'
     )
 
-from packaging.version import Version
-
-if Version(np.__version__) >= Version('1.22'):
-    np.set_printoptions(legacy='1.21')
+np.set_printoptions(legacy='1.21')
 
 # -- General configuration ----------------------------------------------------
 
@@ -74,9 +67,7 @@ extensions = [
     'sphinx.ext.autodoc',
     'sphinx.ext.doctest',
     'sphinx.ext.intersphinx',
-    'sphinx.ext.todo',
     'sphinx.ext.mathjax',
-    'sphinx.ext.inheritance_diagram',
     'sphinx.ext.autosummary',
     'sphinx_design',
     'sphinx_copybutton',
@@ -97,14 +88,8 @@ autosummary_generate = False
 # Add any paths that contain templates here, relative to this directory.
 templates_path = ['_templates']
 
-# The suffix of source filenames.
-source_suffix = '.rst'
-
 # The encoding of source files.
 # source_encoding = 'utf-8'
-
-# The master toctree document.
-master_doc = 'index'
 
 # General information about the project.
 project = 'NiBabel'
@@ -129,15 +114,8 @@ release = version
 # Else, today_fmt is used as the format for a strftime call.
 today_fmt = '%B %d, %Y, %H:%M PDT'
 
-# List of documents that shouldn't be included in the build.
-unused_docs = ['api/generated/gen']
-
 # what to put into API doc (just class doc, just init, or both
 autoclass_content = 'both'
-
-# List of directories, relative to source directory, that shouldn't be searched
-# for source files.
-exclude_trees = ['_build']
 
 # The reST default role (used for this markup: `text`) to use for all documents
 # default_role = None
@@ -160,15 +138,6 @@ pygments_style = 'sphinx'
 # modindex_common_prefix = []
 
 # -- Sphinxext configuration --------------------------------------------------
-
-# Set attributes for layout of inheritance diagrams
-inheritance_graph_attrs = dict(rankdir='LR', size='"6.0, 8.0"', fontsize=14, ratio='compress')
-inheritance_node_attrs = dict(
-    shape='ellipse', fontsize=14, height=0.75, color='dodgerblue1', style='filled'
-)
-
-# Flag to show todo items in rendered output
-todo_include_todos = True
 
 # -- Options for HTML output --------------------------------------------------
 
@@ -256,9 +225,6 @@ html_static_path = ['_static']
 # using the given strftime format.
 # html_last_updated_fmt = '%b %d, %Y'
 
-# Content template for the index page.
-html_index = 'index.html'
-
 # If true, SmartyPants will be used to convert quotes and dashes to
 # typographically correct entities.
 # html_use_smartypants = True
@@ -294,8 +260,6 @@ html_show_sourcelink = True
 
 # Output file base name for HTML help builder.
 htmlhelp_basename = 'nibabeldoc'
-
-mathjax_path = 'https://cdn.mathjax.org/mathjax/latest/MathJax.js?config=TeX-AMS-MML_HTMLorMML'
 
 # -- Options for LaTeX output -------------------------------------------------
 
@@ -333,7 +297,6 @@ intersphinx_mapping = {
     'python': ('https://docs.python.org/3', None),
     'numpy': ('https://numpy.org/doc/stable', None),
     'scipy': ('https://docs.scipy.org/doc/scipy', None),
-    'matplotlib': ('https://matplotlib.org/stable', None),
 }
 
 # Config of plot_directive

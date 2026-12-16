@@ -1,9 +1,10 @@
 ci:
-  autoupdate_schedule: monthly
+  autoupdate_schedule: quarterly
   autoupdate_commit_message: 'chore: update pre-commit hooks'
   autofix_prs: false
   skip:
     - typecheck
+    - uv-lock
 
 exclude: ".*/data/.*"
 repos:
@@ -16,11 +17,16 @@ repos:
       - id: check-json
       - id: check-toml
       - id: check-added-large-files
+        exclude: ^uv\.lock$
       - id: check-case-conflict
       - id: check-merge-conflict
       - id: check-vcs-permalinks
+  - repo: https://github.com/astral-sh/uv-pre-commit
+    rev: 2eebb15a678f00f4bbce9fd2eea72aa5213b3dbd  # frozen: 0.13.15
+    hooks:
+      - id: uv-lock
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: c0f278f1254ccc8fb09676bcdb8d847e7db493e5  # frozen: v0.17.4
+    rev: 38633d9dcfcefeec97cfd6ca7d3466f08dd696d4  # frozen: v0.17.7
     hooks:
       - id: ruff-check
         args: [ --fix, --show-fixes ]
@@ -41,7 +47,7 @@ repos:
         additional_dependencies:
           - tomli
   - repo: https://github.com/python-jsonschema/check-jsonschema
-    rev: 39478bf2c099a58683d3f1aedf675105318b078d  # frozen: 0.39.0
+    rev: 5cd68003238a7d47422b94d96a5fa492667cc92c  # frozen: 0.40.0
     hooks:
       - id: check-citation-file-format
   - repo: https://github.com/pre-commit/pygrep-hooks
@@ -52,6 +58,6 @@ repos:
       - id: rst-directive-colons
       - id: rst-inline-touching-normal
   - repo: https://github.com/zizmorcore/zizmor-pre-commit
-    rev: 06a39750ec31860bb44f2acf67182c40016cd1e7 # frozen: v1.32.0
+    rev: c7d31dc612dffdd4d3b2f2b88b9660d3ab057ee8 # frozen: v1.33.1
     hooks:
       - id: zizmor
