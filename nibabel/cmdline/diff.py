@@ -233,7 +233,7 @@ def get_data_diff(files, max_abs=0, max_rel=0, dtype=np.float64):
             if d1.shape == d2.shape:
                 abs_diff = np.abs(d1 - d2)
                 mean_abs = (np.abs(d1) + np.abs(d2)) * 0.5
-                candidates = np.logical_or(mean_abs != 0, abs_diff != 0)
+                candidates = abs_diff != 0
 
                 if max_abs:
                     candidates[abs_diff <= max_abs] = False
