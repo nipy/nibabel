@@ -449,12 +449,13 @@ class Wrapper:
     def _get_legacy_scale_factor(self, dcm_data):
         """Return scale factors from older 'Modality LUT' macro
 
-        For Philips data we require RescaleType is defined and not set to 'normalized'
+        For Philips MR data we require RescaleType is defined and not set to 'normalized'
         """
+        philips_mr = self.vendor == Vendor.PHILIPS and self.get('Modality', 'MR') == 'MR'
         pix_trans_seq = dcm_data.get('PixelValueTransformationSequence')
         if pix_trans_seq is not None:
             pix_trans = pix_trans_seq[0]
-            if self.vendor != Vendor.PHILIPS or pix_trans.get('RescaleType', 'US') not in (
+            if not philips_mr or pix_trans.get('RescaleType', 'US') not in (
                 '',
                 'US',
                 'normalized',
@@ -463,10 +464,7 @@ class Wrapper:
         if (
             dcm_data.get('RescaleSlope') is not None
             or dcm_data.get('RescaleIntercept') is not None
-        ) and not (
-            self.vendor == Vendor.PHILIPS
-            and dcm_data.get('RescaleType', 'US') in {'', 'US', 'normalized'}
-        ):
+        ) and not (philips_mr and dcm_data.get('RescaleType', 'US') in {'', 'US', 'normalized'}):
             return (dcm_data.get('RescaleSlope', 1), dcm_data.get('RescaleIntercept', 0))
 
     def _get_philips_scale_factor(self, dcm_data):
