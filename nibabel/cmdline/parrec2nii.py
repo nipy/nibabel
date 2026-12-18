@@ -305,6 +305,7 @@ def proc_file(infile, opts):
         in_data = apply_orientation(in_data, ornt)
 
     bvals, bvecs = pr_hdr.get_bvals_bvecs()
+    good_mask = slice(None)  # volumes written to the output image
     if not opts.keep_trace and bvecs is not None:
         # discard Philips DTI trace if present
         bad_mask = np.logical_and(bvals != 0, (bvecs == 0).all(axis=1))
@@ -382,7 +383,7 @@ def proc_file(infile, opts):
             with open(f'{basefilename}.ordering.csv', 'w', newline='') as csvfile:
                 csvwriter = csv.writer(csvfile, delimiter=',')
                 csvwriter.writerow(vol_keys)
-                for vals in zip(*[labels[k] for k in vol_keys]):
+                for vals in zip(*[labels[k][good_mask] for k in vol_keys]):
                     csvwriter.writerow(vals)
 
     # write out dwell time if requested
