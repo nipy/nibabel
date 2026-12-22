@@ -19,9 +19,11 @@ images.
 
 .. note::
 
-   MINC support in NiBabel is currently read-only. You can inspect headers,
-   affines, and scaled or unscaled image data from MINC1 and MINC2 files, and
-   convert them to writable formats such as NIfTI when needed.
+   :class:`~nibabel.minc1.Minc1Image` is read-only.
+   :class:`~nibabel.minc2.Minc2Image` supports both reading and writing
+   ``libminc``-compatible MINC2 (HDF5) files when ``h5py >= 3.11`` is
+   installed. Saving a MINC1 or NIfTI image to ``.mnc`` or ``.mnc2`` via
+   :func:`nibabel.loadsave.save` automatically writes MINC2 format.
 
 *************
 Preliminaries
@@ -46,15 +48,17 @@ image classes:
   classic NetCDF-3 container format (both CDF-1 32-bit and CDF-2 64-bit
   offsets). MINC1 support is built in using NiBabel's vendored pure-Python
   NetCDF-3 reader and requires **zero optional dependencies**.
-* :class:`~nibabel.minc2.Minc2Image` reads **MINC2** files stored in the
-  HDF5 container format (under the ``/minc-2.0`` group). MINC2 support
+* :class:`~nibabel.minc2.Minc2Image` reads and writes **MINC2** files stored
+  in the HDF5 container format (under the ``/minc-2.0`` group). MINC2 support
   requires h5py_ ``>= 3.11``, which can be installed via pip_ using the
   ``minc2`` extra::
 
       pip install nibabel[minc2]
 
-  The ``h5py`` package is imported lazily only when loading a MINC2 file, so
-  importing ``nibabel`` incurs no HDF5 startup overhead.
+  The ``h5py`` package is imported lazily only when reading or writing a MINC2
+  file (and :attr:`~nibabel.minc2.Minc2Image.rw` checks availability without
+  importing ``h5py``), so importing ``nibabel`` incurs no HDF5 startup
+  overhead.
 
 Both formats commonly share the ``.mnc`` filename extension (MINC2 also
 supports ``.mnc2``). :func:`nibabel.loadsave.load` automatically detects the
@@ -358,5 +362,103 @@ never closed):
 ...     hdr_only = Minc1Header.from_fileobj(fobj)
 >>> hdr_only == hdr
 True
+
+********************
+Writing MINC2 images
+********************
+
+When ``h5py >= 3.11`` is installed (``nib.Minc2Image.rw is True``), NiBabel
+writes ``libminc``-compatible MINC2 (HDF5) files via :func:`nibabel.save`,
+:meth:`~nibabel.minc2.Minc2Image.to_filename`,
+:meth:`~nibabel.minc2.Minc2Image.to_file_map`,
+:meth:`~nibabel.minc2.Minc2Image.to_bytes`, and
+:meth:`~nibabel.minc2.Minc2Image.to_stream`.
+
+Saving arrays and converting formats
+====================================
+
+Any 3D or higher-dimensional spatial image with an invertible 4x4 affine can
+be saved directly to ``.mnc`` or ``.mnc2`` (uncompressed or compressed with
+``.gz``, ``.bz2``, or ``.zst``):
+
+.. doctest::
+   :skipif: not __import__('nibabel').Minc2Image.rw
+
+   >>> import tempfile
+   >>> data = np.arange(24, dtype=np.float32).reshape((2, 3, 4))
+   >>> affine = np.diag([2.0, 2.0, 3.0, 1.0])
+   >>> affine[:3, 3] = [-10.0, -20.0, -30.0]
+   >>> m2_img = nib.Minc2Image(data, affine)
+   >>> with tempfile.TemporaryDirectory() as tmpdir:
+   ...     out_path = os.path.join(tmpdir, 'example.mnc')
+   ...     nib.save(m2_img, out_path)
+   ...     loaded = nib.load(out_path)
+   ...     loaded.shape, loaded.get_data_dtype().name, loaded.header.dim_names
+   ((2, 3, 4), 'float32', ('xspace', 'yspace', 'zspace'))
+   >>> np.allclose(loaded.affine, affine)
+   True
+
+:func:`nibabel.save` automatically converts :class:`~nibabel.nifti1.Nifti1Image`
+and :class:`~nibabel.minc1.Minc1Image` instances to
+:class:`~nibabel.minc2.Minc2Image` when saving to ``.mnc`` or ``.mnc2`` (and
+preserves MINC1 metadata and slice scaling losslessly):
+
+.. doctest::
+   :skipif: not __import__('nibabel').Minc2Image.rw
+
+   >>> with tempfile.TemporaryDirectory() as tmpdir:
+   ...     gz_path = os.path.join(tmpdir, 'from_minc1.mnc.gz')
+   ...     nib.save(img, gz_path)
+   ...     rt = nib.load(gz_path)
+   ...     isinstance(rt, nib.Minc2Image), rt.header.dim_names
+   (True, ('zspace', 'yspace', 'xspace'))
+   >>> np.array_equal(rt.get_fdata(), img.get_fdata())
+   True
+
+Supported data types and volume classes
+=======================================
+
+:class:`~nibabel.minc2.Minc2Image` supports writing ``uint8``, ``int8``,
+``uint16``, ``int16``, ``uint32``, ``int32``, ``float32``, ``float64``,
+``complex64``, and ``complex128`` (64-bit integers are rejected by
+``libminc2`` and raise :class:`~nibabel.spatialimages.HeaderDataError`):
+
+* **Floating-point** (``float32``, ``float64``): Stored unscaled, preserving
+  exact floating-point values and ``NaN`` entries.
+* **Scaled integer** (``volume_class='real___'``): Integer arrays fitting
+  within the target dtype bounds are stored losslessly with identity scaling;
+  floating-point arrays saved to integer storage dtypes are linearly quantized
+  using scalar or per-slice ``image-min``/``image-max`` datasets.
+* **Unscaled integer and label** (``volume_class='integer'`` or
+  ``'label__'``): Stored directly without ``image-min``/``image-max`` scaling.
+  When ``header.labels`` is set on a ``'label__'`` image, an HDF5 enumeration
+  (``H5T_ENUM``) datatype is written.
+* **Complex** (``complex64``, ``complex128``): Stored as an HDF5 compound
+  ``('real', 'imag')`` dataset with ``volume_class='complex'``.
+
+You can temporarily override the output storage dtype on save without mutating
+the image header:
+
+.. doctest::
+   :skipif: not __import__('nibabel').Minc2Image.rw
+
+   >>> m2_bytes = m2_img.to_bytes(dtype=np.int16)
+   >>> rt_i16 = nib.Minc2Image.from_bytes(m2_bytes)
+   >>> rt_i16.get_data_dtype().name, m2_img.get_data_dtype().name
+   ('int16', 'float32')
+
+``libminc`` compatibility
+=========================
+
+Written MINC2 files follow the ``libminc`` / ``minc-toolkit`` HDF5
+conventions:
+
+* HDF5 format compatibility bounded to v1.8 (``libver=('earliest', 'v108')``).
+* All string attributes encoded as fixed-length byte strings rather than
+  variable-length HDF5 strings (``H5T_VARIABLE``).
+* Mandatory ``/minc-2.0/info`` group always created (even when empty), with
+  all nested metadata groups preserved.
+* Chunked ``gzip`` (level 4) compression with ``fletcher32`` checksums on
+  non-empty image datasets.
 
 .. include:: links_names.txt
