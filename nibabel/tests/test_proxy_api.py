@@ -385,12 +385,28 @@ class TestMGHAPI(TestAnalyzeProxyAPI):
 class TestMinc1API(_TestProxyAPI):
     module = minc1
     file_class = minc1.Minc1File
-    eg_fname = 'tiny.mnc'
-    eg_shape = (10, 20, 20)
+    eg_files = (
+        ('tiny.mnc', (10, 20, 20)),
+        ('minc1_1_scale.mnc', (10, 20, 20)),
+        ('minc1_4d.mnc', (2, 10, 20, 20)),
+    )
 
     @staticmethod
     def opener(f):
-        return netcdf_file(f, mode='r')
+        return netcdf_file(f, mode='r', mmap=False)
+
+    def _func_dict(self, eg_fname, eg_shape):
+        eg_path = pjoin(DATA_PATH, eg_fname)
+        with self.opener(eg_path) as mnc_obj:
+            arr_out = self.file_class(mnc_obj).get_scaled_data()
+        with open(eg_path, 'rb') as f:
+            raw_bytes = f.read()
+
+        def eg_func():
+            img = self.module.load(eg_path)
+            return img.dataobj, BytesIO(raw_bytes), img.header
+
+        return (eg_func, dict(shape=eg_shape, dtype_out=np.float64, arr_out=arr_out))
 
     def obj_params(self):
         """Iterator returning (``proxy_creator``, ``proxy_params``) pairs
@@ -404,17 +420,8 @@ class TestMinc1API(_TestProxyAPI):
         methods.  This allows the tests to modify the proxy instance without
         having an effect on the later tests in the same function.
         """
-        eg_path = pjoin(DATA_PATH, self.eg_fname)
-        arr_out = self.file_class(self.opener(eg_path)).get_scaled_data()
-
-        def eg_func():
-            mf = self.file_class(self.opener(eg_path))
-            prox = minc1.MincImageArrayProxy(mf)
-            img = self.module.load(eg_path)
-            fobj = open(eg_path, 'rb')
-            return prox, fobj, img.header
-
-        yield (eg_func, dict(shape=self.eg_shape, dtype_out=np.float64, arr_out=arr_out))
+        for eg_fname, eg_shape in self.eg_files:
+            yield self._func_dict(eg_fname, eg_shape)
 
 
 if have_h5py:
@@ -422,8 +429,12 @@ if have_h5py:
     class TestMinc2API(TestMinc1API):
         module = minc2
         file_class = minc2.Minc2File
-        eg_fname = 'small.mnc'
-        eg_shape = (18, 28, 29)
+        eg_files = (
+            ('small.mnc', (18, 28, 29)),
+            ('minc2_1_scale.mnc', (10, 20, 20)),
+            ('minc2_4d.mnc', (2, 10, 20, 20)),
+            ('minc2-4d-d.mnc', (5, 16, 16, 16)),
+        )
 
         @staticmethod
         def opener(f):

@@ -8,10 +8,10 @@
 ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ##
 """Test we can correctly import example MINC2_PATH files"""
 
-import os
 from os.path import join as pjoin
 
 import numpy as np
+import pytest
 from numpy.testing import assert_almost_equal, assert_array_equal
 
 from .. import Nifti1Image
@@ -19,7 +19,8 @@ from .. import load as top_load
 from ..optpkg import optional_package
 from .nibabel_data import get_nibabel_data, needs_nibabel_data
 
-h5py, have_h5py, setup_module = optional_package('h5py')
+_, have_h5py, _ = optional_package('h5py', min_version='3.11')
+pytestmark = pytest.mark.skipif(not have_h5py, reason='h5py >= 3.11 is not installed')
 
 MINC2_PATH = pjoin(get_nibabel_data(), 'nitest-minc2')
 
@@ -41,7 +42,7 @@ class TestEPIFrame:
     zooms = [-0.8984375, -0.8984375, 3.0]
     starts = [117.25609125, 138.89861125, -54.442028]
     example_params = dict(
-        fname=os.path.join(MINC2_PATH, 'mincex_EPI-frame.mnc'),
+        fname=pjoin(MINC2_PATH, 'mincex_EPI-frame.mnc'),
         shape=(40, 256, 256),
         type=np.int16,
         affine=_make_affine((z_cos, y_cos, x_cos), zooms[::-1], starts[::-1]),
@@ -63,7 +64,7 @@ class TestEPIFrame:
         # Check correspondence of data and recorded shape
         data = img.get_fdata()
         assert data.shape == self.example_params['shape']
-        # min, max, mean values from read in SPM2
+        # min, max, mean values from mincstats
         assert_almost_equal(data.min(), self.example_params['min'], 4)
         assert_almost_equal(data.max(), self.example_params['max'], 4)
         assert_almost_equal(data.mean(), self.example_params['mean'], 4)
@@ -80,7 +81,7 @@ class TestB0(TestEPIFrame):
     zooms = [-0.8984375, -0.8984375, 6.49999990444107]
     starts = [105.473101260826, 151.74885125, -61.8714747993248]
     example_params = dict(
-        fname=os.path.join(MINC2_PATH, 'mincex_diff-B0.mnc'),
+        fname=pjoin(MINC2_PATH, 'mincex_diff-B0.mnc'),
         shape=(19, 256, 256),
         type=np.int16,
         affine=_make_affine((z_cos, y_cos, x_cos), zooms[::-1], starts[::-1]),
@@ -95,7 +96,7 @@ class TestB0(TestEPIFrame):
 class TestFA(TestEPIFrame):
     example_params = TestB0.example_params.copy()
     new_params = dict(
-        fname=os.path.join(MINC2_PATH, 'mincex_diff-FA.mnc'),
+        fname=pjoin(MINC2_PATH, 'mincex_diff-FA.mnc'),
         # These values from mincstats
         min=0.008068881038,
         max=1.224754546,
@@ -111,7 +112,7 @@ class TestGado(TestEPIFrame):
     zooms = [1, -1, -1]
     starts = [-75.76775, 115.80462, 81.38605]
     example_params = dict(
-        fname=os.path.join(MINC2_PATH, 'mincex_gado-contrast.mnc'),
+        fname=pjoin(MINC2_PATH, 'mincex_gado-contrast.mnc'),
         shape=(100, 170, 146),
         type=np.int16,
         affine=_make_affine((z_cos, y_cos, x_cos), zooms[::-1], starts[::-1]),
@@ -130,7 +131,7 @@ class TestT1(TestEPIFrame):
     zooms = [1, 1, 1]
     starts = [-90, -126, -12]
     example_params = dict(
-        fname=os.path.join(MINC2_PATH, 'mincex_t1.mnc'),
+        fname=pjoin(MINC2_PATH, 'mincex_t1.mnc'),
         shape=(110, 217, 181),
         type=np.int16,
         affine=_make_affine((z_cos, y_cos, x_cos), zooms[::-1], starts[::-1]),
@@ -145,7 +146,7 @@ class TestT1(TestEPIFrame):
 class TestPD(TestEPIFrame):
     example_params = TestT1.example_params.copy()
     new_params = dict(
-        fname=os.path.join(MINC2_PATH, 'mincex_pd.mnc'),
+        fname=pjoin(MINC2_PATH, 'mincex_pd.mnc'),
         # These values from mincstats
         min=0,
         max=102.5024482,
@@ -157,7 +158,7 @@ class TestPD(TestEPIFrame):
 class TestMask(TestEPIFrame):
     example_params = TestT1.example_params.copy()
     new_params = dict(
-        fname=os.path.join(MINC2_PATH, 'mincex_mask.mnc'),
+        fname=pjoin(MINC2_PATH, 'mincex_mask.mnc'),
         type=np.uint8,
         # These values from mincstats
         min=0,
