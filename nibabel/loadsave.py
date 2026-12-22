@@ -162,13 +162,14 @@ def save(img: FileBasedImage, filename: FileSpec, **kwargs) -> None:
     """
     filename = _stringify_path(filename)
 
-    # Save the type as expected
-    try:
-        img.to_filename(filename, **kwargs)
-    except ImageFileError:
-        pass
-    else:
-        return
+    # Save the type as expected if writable
+    if img.rw:
+        try:
+            img.to_filename(filename, **kwargs)
+        except ImageFileError:
+            pass
+        else:
+            return
 
     # Be nice to users by making common implicit conversions
     froot, ext, trailing = splitext_addext(filename, _compressed_suffixes)
@@ -192,6 +193,9 @@ def save(img: FileBasedImage, filename: FileSpec, **kwargs) -> None:
         valid_klasses = [klass for klass in all_image_classes if lext in klass.valid_exts]
         if not valid_klasses:  # if list is empty
             raise ImageFileError(f'Cannot work out file type of "{filename}"')
+        writable_klasses = [klass for klass in valid_klasses if klass.rw]
+        if writable_klasses:
+            valid_klasses = writable_klasses
 
         # Got a list of valid extensions, but that's no guarantee
         #   the file conversion will work. So, try each image

@@ -6,20 +6,24 @@
 #   copyright and license terms.
 #
 ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ##
-"""Read MINC2 (HDF5) format images.
+"""Read and write MINC2 (HDF5) format images.
 
 MINC2 images store voxel data, spatial geometry, and hierarchical metadata
-under the ``/minc-2.0`` HDF5 group.  Reading MINC2 files requires the optional
+under the ``/minc-2.0`` HDF5 group.  MINC2 support requires the optional
 ``h5py >= 3.11`` dependency (``pip install nibabel[minc2]``), which is imported
 lazily on first use.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import os
+import sys
+import tempfile
 import typing as ty
 import warnings
+from collections.abc import Mapping
 from threading import RLock
 
 import numpy as np
@@ -33,6 +37,9 @@ from ._mincbase import (
     OutOfRangeMode,
     _check_spatial_alignment,
     _decode_attr,
+    _decompose_minc_affine,
+    _deep_copy_meta,
+    _encode_minc_bytes,
     _extract_valid_range,
     _has_scalar_bool,
     _is_empty_sliceobj,
@@ -43,8 +50,10 @@ from ._mincbase import (
     _normalize_attr_value,
     _normalize_dim_attrs,
     _positive_h5_slicer,
+    _quantize_minc_data,
     _validate_open_params,
     _validate_out_of_range,
+    _validate_proxy_raw_scale,
     _validate_spacing,
 )
 from .deprecated import deprecate_with_version
@@ -53,6 +62,8 @@ from .filename_parser import _stringify_path, splitext_addext
 from .fileslice import canonical_slicers, is_fancy
 from .openers import ImageOpener
 from .optpkg import optional_package
+from .pkg_info import __version__
+from .spatialimages import HeaderDataError
 
 if ty.TYPE_CHECKING:
     import numpy.typing as npt
@@ -72,12 +83,33 @@ __all__ = [
     'MincHeader',
     'MincImageArrayProxy',
     'load',
+    'save',
 ]
 
 Minc2Error = MincError
 
 # Match libminc default 10 MiB HDF5 raw data chunk cache
 _HDF5_RDCC_NBYTES: int = 10 * 1024 * 1024
+_MINC_STD_VARID: np.bytes_ = np.bytes_(b'MINC standard variable')
+_MINC_STD_VERSION: np.bytes_ = np.bytes_(b'MINC Version    1.0')
+_HDF5_CHUNK_TARGET_BYTES: int = 1024 * 1024
+
+
+def _has_h5py() -> bool:
+    """Return True if ``h5py`` is importable without eagerly importing it."""
+    if 'h5py' in sys.modules:
+        return sys.modules['h5py'] is not None
+    try:
+        return importlib.util.find_spec('h5py') is not None
+    except (ImportError, ValueError):
+        return False
+
+
+class _LazyH5pyRw:
+    """Non-data descriptor reporting ``h5py`` availability without importing it."""
+
+    def __get__(self, obj: object, objtype: type | None = None) -> bool:
+        return _has_h5py()
 
 
 def _import_h5py() -> ty.Any:
@@ -92,6 +124,299 @@ def _import_h5py() -> ty.Any:
     if not have_h5py:
         raise ImportError(h5py._msg)
     return h5py
+
+
+def _encode_h5_attr(val: ty.Any) -> ty.Any:
+    """Encode a Python/NumPy attribute value for libminc-compatible HDF5 storage.
+
+    All string values are written as fixed-length byte scalars (``np.bytes_``)
+    or fixed-length byte arrays (``'S...'``) — never variable-length UTF-8
+    strings (``H5T_VARIABLE``), which corrupt ``libminc`` readers.
+    """
+    if isinstance(val, (str, np.str_, bytes, bytearray, np.bytes_)):
+        return _encode_minc_bytes(str(val) if isinstance(val, np.str_) else val)
+    if isinstance(val, (bool, np.bool_)):
+        return np.bool_(val)
+    if isinstance(val, (int, np.integer)):
+        iv = int(val)
+        if -(1 << 31) <= iv < (1 << 31):
+            return np.int32(iv)
+        if 0 <= iv < (1 << 32):
+            return np.uint32(iv)
+        return np.int64(iv) if iv < (1 << 63) else np.uint64(iv)
+    if isinstance(val, (float, np.floating)):
+        return np.float64(val)
+    if isinstance(val, np.ndarray):
+        if val.dtype.kind in ('U', 'S'):
+            if val.ndim == 0 or val.size == 1:
+                item = val.item()
+                return _encode_minc_bytes(str(item) if isinstance(item, np.str_) else item)
+            encoded = [
+                bytes(_encode_minc_bytes(str(x) if isinstance(x, np.str_) else x))
+                for x in val.flat
+            ]
+            width = max(2, max((len(b) for b in encoded), default=1))
+            return np.array(encoded, dtype=f'S{width}').reshape(val.shape)
+        if val.dtype.kind == 'O':
+            items = list(val.flat)
+            if not items:
+                return np.bytes_(b'')
+            if all(isinstance(x, (str, np.str_, bytes, bytearray, np.bytes_)) for x in items):
+                encoded = [
+                    bytes(_encode_minc_bytes(str(x) if isinstance(x, np.str_) else x))
+                    for x in items
+                ]
+                width = max(2, max((len(b) for b in encoded), default=1))
+                return np.array(encoded, dtype=f'S{width}').reshape(val.shape)
+            return np.asarray(val, dtype='<f8')
+        if val.ndim == 0:
+            return _encode_h5_attr(val.item())
+        dt = val.dtype.newbyteorder('<') if val.dtype.names is None else val.dtype
+        return np.asarray(val, dtype=dt)
+    if isinstance(val, (list, tuple)):
+        if len(val) == 0:
+            return np.bytes_(b'')
+        if all(isinstance(x, (str, np.str_, bytes, bytearray, np.bytes_)) for x in val):
+            encoded = [
+                bytes(_encode_minc_bytes(str(x) if isinstance(x, np.str_) else x)) for x in val
+            ]
+            if len(encoded) == 1:
+                return np.bytes_(encoded[0])
+            width = max(2, max((len(b) for b in encoded), default=1))
+            return np.array(encoded, dtype=f'S{width}')
+        return _encode_h5_attr(np.asarray(val))
+    return _encode_minc_bytes(str(val))
+
+
+def _compute_h5_chunks(
+    shape: tuple[int, ...],
+    itemsize: int,
+    target_bytes: int = _HDF5_CHUNK_TARGET_BYTES,
+) -> tuple[int, ...] | None:
+    """Compute HDF5 chunk edges safe for any shape (``None`` for empty arrays)."""
+    if not shape or any(s <= 0 for s in shape):
+        return None
+    chunks = [1] * len(shape)
+    elem_budget = max(1, target_bytes // max(1, itemsize))
+    prod = 1
+    for i in range(len(shape) - 1, -1, -1):
+        dim = int(shape[i])
+        avail = max(1, elem_budget // prod)
+        chunks[i] = min(dim, avail)
+        prod *= chunks[i]
+    return tuple(chunks)
+
+
+def _write_h5_group_info(group: ty.Any, info: Mapping[str, ty.Any]) -> None:
+    """Recursively populate ``/minc-2.0/info`` matching :func:`_extract_h5_group_info`."""
+    for key, val in sorted(info.items()):
+        name = str(key)
+        if isinstance(val, Mapping):
+            if any(isinstance(v, Mapping) for v in val.values()):
+                sub = group.create_group(name)
+                _write_h5_group_info(sub, val)
+            else:
+                ds = group.create_dataset(name, data=np.int32(0), track_times=False)
+                for ak, av in sorted(val.items()):
+                    ds.attrs[str(ak)] = _encode_h5_attr(av)
+        else:
+            group.attrs[name] = _encode_h5_attr(val)
+
+
+def _resolve_minc2_class_and_labels(
+    header: Minc2Header,
+    out_dtype: np.dtype[ty.Any],
+) -> tuple[str, dict[int, str] | None]:
+    """Determine effective MINC2 volume class and label table for writing."""
+    vclass = header.volume_class
+    labels = header.labels
+    if np.issubdtype(out_dtype, np.complexfloating):
+        return 'complex', None
+    if vclass == 'complex':
+        vclass = 'real___'
+    if np.issubdtype(out_dtype, np.floating):
+        return 'real___', None
+    # Integer storage dtype
+    if vclass == 'label__' or (labels is not None and vclass == 'real___'):
+        return 'label__', labels
+    if vclass == 'integer':
+        return 'integer', None
+    return 'real___', None
+
+
+def _build_h5_image_dtype(
+    h5py: ty.Any,
+    stored_dtype: np.dtype[ty.Any],
+    volume_class: str,
+    labels: dict[int, str] | None,
+) -> ty.Any:
+    """Build HDF5 dataset dtype (including ``H5T_ENUM`` for labeled volumes)."""
+    if volume_class == 'label__' and labels:
+        info = np.iinfo(stored_dtype)
+        inv: dict[str, int] = {}
+        for raw_val, raw_name in sorted(labels.items()):
+            iv = int(raw_val)
+            name = str(raw_name)
+            if iv < info.min or iv > info.max:
+                raise HeaderDataError(
+                    f'Label value {iv} outside range [{info.min}, {info.max}] for {stored_dtype}'
+                )
+            if not name or name in inv:
+                raise HeaderDataError(f'Invalid or duplicate label name: {name!r}')
+            inv[name] = iv
+        return h5py.enum_dtype(inv, basetype=stored_dtype)
+    return stored_dtype
+
+
+def _prepare_minc2_global_attrs(
+    header: Minc2Header,
+    volume_class: str,
+) -> dict[str, ty.Any]:
+    """Build normalized ``/minc-2.0`` global attributes for deterministic writes."""
+    gattrs: dict[str, ty.Any] = _deep_copy_meta(header._global_attrs)
+    gattrs['class'] = volume_class
+    if not gattrs.get('ident'):
+        gattrs['ident'] = 'nibabel-minc2'
+    if not gattrs.get('minc_version'):
+        gattrs['minc_version'] = '2.0.0'
+    if 'history' not in gattrs:
+        gattrs['history'] = f'Created by NiBabel {__version__}\n'
+    return gattrs
+
+
+def _reconstruct_minc2_affine(
+    dim_names: tuple[str, ...],
+    spatial_axes: tuple[int, int, int],
+    dimensions: Mapping[str, Mapping[str, ty.Any]],
+) -> np.ndarray:
+    """Compute exact 4x4 affine matching :meth:`Minc2File.get_affine`."""
+    rot_mat = np.eye(3, dtype=np.float64)
+    steps = np.zeros((3,), dtype=np.float64)
+    starts = np.zeros((3,), dtype=np.float64)
+    for i, ax in enumerate(spatial_axes):
+        dim = dimensions[dim_names[ax]]
+        cos = np.asarray(dim['direction_cosines'], dtype=np.float64)
+        rot_mat[:, i] = cos / float(np.linalg.norm(cos))
+        steps[i] = float(dim['step'])
+        starts[i] = float(dim['start'])
+    aff = np.eye(4, dtype=np.float64)
+    aff[:3, :3] = rot_mat * steps
+    aff[:3, 3] = np.dot(rot_mat, starts)
+    return aff
+
+
+def _write_minc2_header_groups(
+    target: ty.Any,
+    dim_names: tuple[str, ...],
+    dimensions: Mapping[str, Mapping[str, ty.Any]],
+    global_attrs: Mapping[str, ty.Any],
+    info: Mapping[str, ty.Any],
+) -> ty.Any:
+    """Write ``/minc-2.0`` attrs, ``info``, ``dimensions``, and ``image/0`` group."""
+    root = (
+        target
+        if getattr(target, 'name', None) == '/minc-2.0'
+        else target.require_group('minc-2.0')
+    )
+    for key, val in sorted(global_attrs.items()):
+        root.attrs[str(key)] = _encode_h5_attr(val)
+
+    # Mandatory /minc-2.0/info group (required even when empty by libminc hdf_open)
+    info_grp = root.require_group('info')
+    _write_h5_group_info(info_grp, info)
+
+    # /minc-2.0/dimensions group
+    dims_grp = root.require_group('dimensions')
+    for name in dim_names:
+        dim_dict = dimensions[name]
+        length = int(dim_dict['length'])
+        if dim_dict.get('spacing') == 'irregular' and 'offsets' in dim_dict:
+            offsets = np.asarray(dim_dict['offsets'], dtype='<f8')
+            dset = dims_grp.create_dataset(name, data=offsets, track_times=False)
+            if 'widths' in dim_dict:
+                widths = np.asarray(dim_dict['widths'], dtype='<f8')
+                w_dset = dims_grp.create_dataset(f'{name}-width', data=widths, track_times=False)
+                w_dset.attrs['dimorder'] = _encode_minc_bytes(name)
+                w_dset.attrs['length'] = np.uint32(length)
+        else:
+            dset = dims_grp.create_dataset(name, data=np.float64(0.0), track_times=False)
+
+        for ak, av in sorted(dim_dict.items()):
+            if ak in ('offsets', 'widths'):
+                continue
+            if ak == 'length':
+                dset.attrs['length'] = np.uint32(int(av))
+            elif ak in ('step', 'start', 'width'):
+                dset.attrs[ak] = np.float64(av)
+            elif ak == 'direction_cosines':
+                dset.attrs[ak] = np.asarray(av, dtype='<f8')
+            else:
+                dset.attrs[str(ak)] = _encode_h5_attr(av)
+
+    img_root = root.require_group('image')
+    return img_root.require_group('0')
+
+
+def _write_minc2_h5(
+    h5py: ty.Any,
+    h5f: ty.Any,
+    stored_arr: np.ndarray,
+    dim_names: tuple[str, ...],
+    dimensions: Mapping[str, Mapping[str, ty.Any]],
+    global_attrs: Mapping[str, ty.Any],
+    info: Mapping[str, ty.Any],
+    volume_class: str,
+    valid_range: np.ndarray,
+    scale_info: tuple[np.ndarray, tuple[str, ...], np.ndarray, tuple[str, ...]] | None,
+    labels: dict[int, str] | None,
+) -> None:
+    """Write a complete libminc-compatible MINC2 HDF5 hierarchy into ``h5f``."""
+    img_grp = _write_minc2_header_groups(h5f, dim_names, dimensions, global_attrs, info)
+
+    h5_dtype = _build_h5_image_dtype(h5py, stored_arr.dtype, volume_class, labels)
+    chunks = _compute_h5_chunks(stored_arr.shape, stored_arr.dtype.itemsize)
+    if chunks is not None:
+        img_dset = img_grp.create_dataset(
+            'image',
+            data=stored_arr,
+            dtype=h5_dtype,
+            chunks=chunks,
+            compression='gzip',
+            compression_opts=4,
+            fletcher32=True,
+            track_times=False,
+        )
+    else:
+        img_dset = img_grp.create_dataset(
+            'image',
+            data=stored_arr,
+            dtype=h5_dtype,
+            track_times=False,
+        )
+
+    img_dset.attrs['complete'] = np.bytes_(b'true_')
+    img_dset.attrs['dimorder'] = _encode_minc_bytes(','.join(dim_names))
+    img_dset.attrs['valid_range'] = np.asarray(valid_range, dtype='<f8')
+    img_dset.attrs['varid'] = _MINC_STD_VARID
+    img_dset.attrs['vartype'] = np.bytes_(b'group________')
+    img_dset.attrs['version'] = _MINC_STD_VERSION
+
+    if scale_info is not None:
+        imin_arr, imin_dims, imax_arr, imax_dims = scale_info
+        for ds_name, arr_val, s_dims in (
+            ('image-min', imin_arr, imin_dims),
+            ('image-max', imax_arr, imax_dims),
+        ):
+            if len(s_dims) == 0:
+                ds_val: np.ndarray | np.float64 = np.float64(np.asarray(arr_val).item())
+            else:
+                ds_val = np.asarray(arr_val, dtype='<f8')
+            s_dset = img_grp.create_dataset(ds_name, data=ds_val, track_times=False)
+            if len(s_dims) > 0:
+                s_dset.attrs['dimorder'] = _encode_minc_bytes(','.join(s_dims))
+            s_dset.attrs['varid'] = _MINC_STD_VARID
+            s_dset.attrs['vartype'] = np.bytes_(b'var_attribute')
+            s_dset.attrs['version'] = _MINC_STD_VERSION
 
 
 def _extract_h5_group_info(group: ty.Any) -> dict[str, ty.Any]:
@@ -618,14 +943,89 @@ class Minc2Header(MincHeader):
                     except Exception:
                         pass
 
+    def write_to(self, fileobj: ty.Any) -> None:
+        """Write this MINC2 header to an HDF5 group/file or binary stream.
+
+        Parameters
+        ----------
+        fileobj : h5py.File, h5py.Group, or io.IOBase
+            When given an open ``h5py.File`` or ``h5py.Group``, populates
+            ``/minc-2.0`` global attributes, ``info``, ``dimensions``, and
+            ``image/0`` directly.  When given a writable binary file-like
+            object, serializes a complete valid MINC2 HDF5 container with a
+            zero-filled placeholder image dataset matching this header's shape
+            and dtype (without closing ``fileobj``), so
+            :meth:`from_fileobj` can read it back cleanly.
+        """
+        h5py = _import_h5py()
+        raw_dt = self.get_data_dtype()
+        if raw_dt.names is not None or raw_dt.newbyteorder('=') not in self._supported_dtypes:
+            raise HeaderDataError(
+                f'Data dtype {raw_dt} is not supported by {self.__class__.__name__}'
+            )
+        out_dtype = raw_dt.newbyteorder('<')
+        shape = self.get_data_shape()
+        affine = self.get_best_affine()
+        dim_names, spatial_axes, dimensions = _decompose_minc_affine(affine, shape, self)
+        volume_class, labels = _resolve_minc2_class_and_labels(self, out_dtype)
+        global_attrs = _prepare_minc2_global_attrs(self, volume_class)
+
+        if isinstance(fileobj, (h5py.File, h5py.Group)):
+            _write_minc2_header_groups(fileobj, dim_names, dimensions, global_attrs, self._info)
+        else:
+            zeros = np.zeros(shape, dtype=out_dtype)
+            stored, valid_range, scale_info = _quantize_minc_data(
+                zeros,
+                out_dtype,
+                dim_names,
+                volume_class,
+                supported_dtypes=self._supported_dtypes,
+            )
+            buf = io.BytesIO()
+            try:
+                with h5py.File(buf, 'w', libver=('earliest', 'v108')) as h5f:
+                    _write_minc2_h5(
+                        h5py,
+                        h5f,
+                        stored,
+                        dim_names,
+                        dimensions,
+                        global_attrs,
+                        self._info,
+                        volume_class,
+                        valid_range,
+                        scale_info,
+                        labels,
+                    )
+                fileobj.write(buf.getvalue())
+            finally:
+                buf.close()
+
+        # Sync in-memory header metadata with written MINC2 representation
+        self._dim_names = dim_names
+        self._spatial_axes = spatial_axes
+        self._dimensions = _deep_copy_meta(dimensions)
+        self._global_attrs = _deep_copy_meta(global_attrs)
+        self._labels = None if labels is None else {int(k): str(v) for k, v in labels.items()}
+        self._affine = _reconstruct_minc2_affine(dim_names, spatial_axes, dimensions)
+        self._dtype = out_dtype.newbyteorder('=')
+        zooms = tuple(
+            abs(float(dimensions[n]['step']))
+            if 'step' in dimensions[n]
+            else (0.0 if n == 'vector_dimension' else 1.0)
+            for n in dim_names
+        )
+        self._zooms = zooms
+
 
 class Minc2Image(_MincBaseImage):
     """Class for MINC2 (HDF5) format images.
 
-    Reads MINC2 volumes (``.mnc``, ``.mnc2``, and compressed ``.gz`` /
-    ``.bz2`` / ``.zst`` variants) into a :class:`Minc2Header` carrying full
-    normalized MINC2 metadata (including ``/minc-2.0/info`` subgroups and
-    ``H5T_ENUM`` label tables) and a lazy :class:`MincImageArrayProxy`.
+    Reads and writes MINC2 volumes (``.mnc``, ``.mnc2``, and compressed
+    ``.gz`` / ``.bz2`` / ``.zst`` variants) into a :class:`Minc2Header`
+    carrying full normalized MINC2 metadata (including ``/minc-2.0/info``
+    subgroups and ``H5T_ENUM`` label tables) and a lazy
+    :class:`MincImageArrayProxy`.
     """
 
     header_class: type[Minc2Header] = Minc2Header
@@ -633,6 +1033,10 @@ class Minc2Image(_MincBaseImage):
     _meta_sniff_len: int = 8
     valid_exts: tuple[str, ...] = ('.mnc', '.mnc2')
     files_types: tuple[tuple[str, str], ...] = (('image', '.mnc'),)
+    if ty.TYPE_CHECKING:
+        rw: bool
+    else:
+        rw = _LazyH5pyRw()
 
     @classmethod
     def filespec_to_file_map(klass, filespec: FileSpec) -> FileMap:
@@ -773,5 +1177,225 @@ class Minc2Image(_MincBaseImage):
                         pass
             raise
 
+    def to_filename(self, filename: FileSpec, **kwargs: ty.Any) -> None:
+        """Write image to MINC2 file implied by ``filename``.
+
+        Leaves ``self.file_map`` unchanged if writing fails.
+        """
+        file_map = self.filespec_to_file_map(filename)
+        self.to_file_map(file_map=file_map, **kwargs)
+        self.file_map = file_map
+
+    def _holds_open_path(self, fname: str) -> bool:
+        """Return True if our dataobj proxy currently keeps ``fname`` open."""
+        dataobj: object = self._dataobj
+        if not isinstance(dataobj, MincImageArrayProxy):
+            return False
+        mfile = dataobj.minc_file
+        open_fname = getattr(mfile, '_filename', None)
+        if open_fname is None or getattr(mfile, '_mincfile', None) is None:
+            return False
+        try:
+            return os.path.exists(fname) and os.path.samefile(fname, open_fname)
+        except OSError:
+            return False
+
+    def to_file_map(  # type: ignore[override]
+        self,
+        file_map: FileMap | None = None,
+        dtype: npt.DTypeLike | None = None,
+    ) -> None:
+        """Write image to ``file_map`` or contained ``self.file_map``.
+
+        Writes a ``libminc``-compatible MINC2 HDF5 file (``libver=('earliest',
+        'v108')``, fixed-length byte string attributes, mandatory
+        ``/minc-2.0/info`` group, gzip level 4 + fletcher32 chunked storage)
+        to a filesystem path (including ``.gz``/``.bz2``/``.zst`` compressed
+        outputs) or binary file-like object.
+
+        Parameters
+        ----------
+        file_map : None or mapping, optional
+            Files mapping containing an ``'image'``
+            :class:`~nibabel.fileholders.FileHolder`.  If ``None`` (default),
+            uses ``self.file_map``.
+        dtype : numpy dtype specifier or None, optional
+            Optional on-disk storage dtype override.  Does not permanently
+            modify ``self.header``'s dtype.
+        """
+        h5py = _import_h5py()
+        if file_map is None:
+            file_map = self.file_map
+        holder = file_map['image']
+        if holder.fileobj is None and holder.filename is None:
+            raise FileHolderError('No filename or fileobj present')
+
+        self.update_header()
+        hdr = self._header
+        assert isinstance(hdr, Minc2Header)
+
+        # Resolve and validate target storage dtype without mutating header
+        raw_dt = hdr.get_data_dtype() if dtype is None else np.dtype(dtype)
+        if raw_dt.names is not None or raw_dt.newbyteorder('=') not in hdr._supported_dtypes:
+            raise HeaderDataError(
+                f'Data dtype {raw_dt} is not supported by {hdr.__class__.__name__}'
+            )
+        out_dtype = raw_dt.newbyteorder('<')
+
+        affine = self._affine if self._affine is not None else hdr.get_best_affine()
+        dim_names, spatial_axes, dimensions = _decompose_minc_affine(affine, self.shape, hdr)
+        volume_class, labels = _resolve_minc2_class_and_labels(hdr, out_dtype)
+
+        # Read source voxel data BEFORE modifying/truncating any output target.
+        # Preserve raw integer voxels & slice scaling losslessly when writing
+        # from a MincImageArrayProxy with matching integer MI_CLASS_REAL dtype.
+        proxy_raw: (
+            tuple[
+                np.ndarray,
+                np.ndarray,
+                tuple[np.ndarray, tuple[str, ...], np.ndarray, tuple[str, ...]] | None,
+            ]
+            | None
+        ) = None
+        data_for_write: ty.Any = None
+        dataobj: object = self._dataobj
+        if (
+            volume_class == 'real___'
+            and np.issubdtype(out_dtype, np.integer)
+            and isinstance(dataobj, MincImageArrayProxy)
+            and dataobj._shape == dataobj._orig_shape
+            and dataobj.dtype.names is None
+            and dataobj.dtype.newbyteorder('=') == out_dtype.newbyteorder('=')
+            and getattr(dataobj.minc_file, '_volume_class', 'real___') == 'real___'
+            and tuple(getattr(dataobj.minc_file, '_dim_names', ())) == dim_names
+        ):
+            mfile = dataobj.minc_file
+            validated_proxy = _validate_proxy_raw_scale(
+                mfile._get_valid_range(),
+                mfile._get_scale_info(),
+                self.shape,
+                dim_names,
+                out_dtype,
+            )
+            if validated_proxy is not None:
+                valid_vr, valid_scale = validated_proxy
+                raw_unscaled = dataobj.get_unscaled()
+                proxy_raw = (raw_unscaled, valid_vr, valid_scale)
+                data_for_write = raw_unscaled
+        if proxy_raw is None:
+            data_for_write = np.asanyarray(self._dataobj)
+
+        stored, valid_range, scale_info = _quantize_minc_data(
+            data_for_write,
+            out_dtype,
+            dim_names,
+            volume_class,
+            supported_dtypes=hdr._supported_dtypes,
+            proxy_raw=proxy_raw,
+        )
+        global_attrs = _prepare_minc2_global_attrs(hdr, volume_class)
+
+        def _dump_to_h5(h5f: ty.Any) -> None:
+            _write_minc2_h5(
+                h5py,
+                h5f,
+                stored,
+                dim_names,
+                dimensions,
+                global_attrs,
+                hdr._info,
+                volume_class,
+                valid_range,
+                scale_info,
+                labels,
+            )
+
+        if holder.fileobj is not None:
+            fobj = holder.fileobj
+            buf = io.BytesIO()
+            try:
+                with h5py.File(buf, 'w', libver=('earliest', 'v108')) as h5f:
+                    _dump_to_h5(h5f)
+                payload = buf.getvalue()
+            finally:
+                buf.close()
+            if getattr(fobj, 'seekable', lambda: False)():
+                fobj.seek(holder.pos)
+            fobj.write(payload)
+            if holder.pos == 0 and hasattr(fobj, 'truncate'):
+                try:
+                    fobj.truncate()
+                except (OSError, io.UnsupportedOperation):
+                    pass
+        else:
+            assert holder.filename is not None
+            fname = os.fspath(holder.filename)
+            _, _, trailing = splitext_addext(fname, self._compressed_suffixes)
+            is_compressed = bool(trailing)
+            if is_compressed or holder.pos != 0:
+                buf = io.BytesIO()
+                try:
+                    with h5py.File(buf, 'w', libver=('earliest', 'v108')) as h5f:
+                        _dump_to_h5(h5f)
+                    payload = buf.getvalue()
+                finally:
+                    buf.close()
+                with ImageOpener(fname, 'wb') as out_f:
+                    if holder.pos != 0:
+                        out_f.seek(holder.pos)
+                    out_f.write(payload)
+            elif self._holds_open_path(fname):
+                # Avoid HDF5 error when overwriting an open read-only file handle
+                parent_dir = os.path.dirname(os.path.abspath(fname)) or '.'
+                fd, tmp_name = tempfile.mkstemp(dir=parent_dir, suffix='.mnc.tmp')
+                try:
+                    with (
+                        os.fdopen(fd, 'w+b') as tmp_f,
+                        h5py.File(tmp_f, 'w', libver=('earliest', 'v108')) as h5f,
+                    ):
+                        _dump_to_h5(h5f)
+                    # Close the open HDF5 handle before replacing the target path
+                    # (Windows MoveFileExW rejects replacing open files).
+                    ty.cast('MincImageArrayProxy', self._dataobj).minc_file.close()
+                    os.replace(tmp_name, fname)
+                except Exception:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                    raise
+            else:
+                # Stream through a Python binary file object so on-disk output is
+                # byte-for-byte identical to ``to_bytes()`` / ``to_stream()``.
+                with (
+                    open(fname, 'w+b') as bin_f,
+                    h5py.File(bin_f, 'w', libver=('earliest', 'v108')) as h5f,
+                ):
+                    _dump_to_h5(h5f)
+
+        # Sync in-memory header with written metadata when no temporary dtype override
+        if dtype is None:
+            synced_zooms = tuple(
+                abs(float(dimensions[n]['step']))
+                if 'step' in dimensions[n]
+                else (0.0 if n == 'vector_dimension' else 1.0)
+                for n in dim_names
+            )
+            synced_affine = _reconstruct_minc2_affine(dim_names, spatial_axes, dimensions)
+            self._header = self.header_class._from_raw_fields(
+                data_dtype=out_dtype.newbyteorder('='),
+                shape=self.shape,
+                zooms=synced_zooms,
+                affine=synced_affine,
+                dim_names=dim_names,
+                spatial_axes=spatial_axes,
+                dimensions=dimensions,
+                global_attrs=global_attrs,
+                info=hdr._info,
+                labels=labels,
+            )
+        self.file_map = file_map
+
 
 load = Minc2Image.from_filename
+save = Minc2Image.instance_to_filename

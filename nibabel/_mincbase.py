@@ -16,6 +16,8 @@ siblings.
 
 from __future__ import annotations
 
+import itertools
+import math
 import typing as ty
 import warnings
 from collections.abc import Mapping, Sequence
@@ -25,7 +27,8 @@ from threading import RLock
 import numpy as np
 
 from . import arrayproxy
-from .filebasedimages import SerializableImage
+from .arraywriters import WriterError
+from .filebasedimages import FileBasedHeader, SerializableImage
 from .fileslice import canonical_slicers
 from .spatialimages import HeaderDataError, SpatialHeader, SpatialImage
 
@@ -76,10 +79,25 @@ _MINC2_SUPPORTED_DTYPES: frozenset[np.dtype[ty.Any]] = _MINC1_SUPPORTED_DTYPES |
 
 _SCALAR_FLOAT_DIM_ATTRS: frozenset[str] = frozenset({'step', 'start', 'width'})
 _SCALAR_INT_DIM_ATTRS: frozenset[str] = frozenset({'length'})
+_CANONICAL_SPATIAL_NAMES: tuple[str, str, str] = ('xspace', 'yspace', 'zspace')
+_SPATIAL_PERMS: tuple[tuple[int, int, int], ...] = tuple(
+    ty.cast('tuple[int, int, int]', p) for p in itertools.permutations((0, 1, 2))
+)
+_SLICE_SCALE_DYNAMIC_RATIO: float = 16.0
 
 
 class MincError(Exception):
     """Error when reading or parsing MINC files."""
+
+
+def _encode_minc_bytes(val: str | bytes | bytearray | np.bytes_) -> np.bytes_:
+    """Encode string/bytes as a fixed-length ``np.bytes_`` scalar for MINC."""
+    if isinstance(val, (bytes, bytearray, np.bytes_)):
+        return np.bytes_(bytes(val))
+    try:
+        return np.bytes_(val.encode('latin-1'))
+    except UnicodeEncodeError:
+        return np.bytes_(val.encode('utf-8'))
 
 
 def _decode_attr(val: ty.Any, encoding: str = 'latin-1') -> str:
@@ -421,6 +439,584 @@ def _deep_copy_meta(obj: ty.Any) -> ty.Any:
     if isinstance(obj, tuple):
         return tuple(_deep_copy_meta(v) for v in obj)
     return obj
+
+
+def _decompose_minc_affine(
+    affine: npt.ArrayLike,
+    shape: Sequence[int],
+    header: MincHeader,
+) -> tuple[tuple[str, ...], tuple[int, int, int], dict[str, dict[str, ty.Any]]]:
+    """Decompose a 4x4 affine and image shape into MINC dimension geometry.
+
+    Parameters
+    ----------
+    affine : (4, 4) array-like
+        Voxel-to-world RAS+ affine matrix.
+    shape : sequence of int
+        Image array shape (must have ``len(shape) >= 3``).
+    header : MincHeader
+        Source MINC header providing existing ``dim_names``, ``dimensions``,
+        and non-spatial ``zooms`` when available.
+
+    Returns
+    -------
+    dim_names : tuple of str
+        Unique MINC dimension names in file axis order.
+    spatial_axes : tuple of 3 ints
+        Axis indices corresponding to the three spatial dimensions.
+    dimensions : dict of {str: dict}
+        Per-dimension normalized attribute dicts ready for MINC writing.
+
+    Raises
+    ------
+    MincError
+        If ``len(shape) < 3``, ``affine`` is not a finite 4x4 matrix, or its
+        spatial 3x3 submatrix is singular.
+    ValueError
+        If a spatial dimension explicitly declares ``spacing == 'irregular'``.
+    """
+    shape_t = tuple(int(s) for s in shape)
+    ndim = len(shape_t)
+    if ndim < 3:
+        raise MincError(f'MINC requires at least 3 dimensions, got shape {shape_t}')
+
+    aff = np.asarray(affine, dtype=np.float64)
+    if aff.shape != (4, 4) or not np.all(np.isfinite(aff)):
+        raise MincError(f'Affine must be a finite (4, 4) matrix, got shape {aff.shape}')
+
+    mat = aff[:3, :3]
+    origin = aff[:3, 3]
+    col_norms = np.linalg.norm(mat, axis=0)
+    if np.any(col_norms == 0.0) or not np.all(np.isfinite(col_norms)):
+        raise MincError('Spatial affine matrix is singular')
+    r_pos = mat / col_norms
+    if abs(float(np.linalg.det(r_pos))) < 1e-12:
+        raise MincError('Spatial affine matrix is singular')
+
+    # Preserve header.dim_names if length == ndim, unique, and has 3 spatial dims
+    hdr_dims = header._dimensions
+    dim_names: tuple[str, ...]
+    spatial_axes: tuple[int, int, int]
+    preserved = False
+    if (
+        header._dim_names is not None
+        and len(header._dim_names) == ndim
+        and len(set(header._dim_names)) == ndim
+    ):
+        cand_spatial = tuple(
+            i
+            for i, name in enumerate(header._dim_names)
+            if _is_spatial_dim(name, hdr_dims.get(name))
+        )
+        if len(cand_spatial) == 3:
+            dim_names = header._dim_names
+            spatial_axes = (cand_spatial[0], cand_spatial[1], cand_spatial[2])
+            preserved = True
+
+    if not preserved:
+        # Pick unique ('xspace', 'yspace', 'zspace') by max anatomical alignment
+        abs_r = np.abs(r_pos)
+        best_perm = max(
+            _SPATIAL_PERMS,
+            key=lambda p: float(abs_r[p[0], 0] + abs_r[p[1], 1] + abs_r[p[2], 2]),
+        )
+        synth_names: list[str] = [_CANONICAL_SPATIAL_NAMES[w] for w in best_perm]
+        if ndim >= 4:
+            synth_names.append('time')
+        synth_names.extend(f'dim{k}' for k in range(4, ndim))
+        dim_names = tuple(synth_names)
+        spatial_axes = (0, 1, 2)
+
+    # Compute unit direction_cosines, signed steps, and starts for the 3 spatial dims
+    r_unit = np.empty((3, 3), dtype=np.float64)
+    spatial_steps = np.empty((3,), dtype=np.float64)
+    for i, ax in enumerate(spatial_axes):
+        name = dim_names[ax]
+        existing = hdr_dims.get(name, {})
+        ref_cos: np.ndarray | None = None
+        if 'direction_cosines' in existing:
+            cand_cos = np.asarray(existing['direction_cosines'], dtype=np.float64)
+            if cand_cos.shape == (3,) and np.all(np.isfinite(cand_cos)):
+                cnorm = float(np.linalg.norm(cand_cos))
+                if cnorm > 0.0:
+                    ref_cos = cand_cos / cnorm
+        if ref_cos is None:
+            if name in _SPATIAL_DEFAULT_COS:
+                ref_cos = np.asarray(_SPATIAL_DEFAULT_COS[name], dtype=np.float64)
+            else:
+                ref_cos = np.zeros((3,), dtype=np.float64)
+                ref_cos[i] = 1.0
+        col = mat[:, i]
+        dot = float(np.dot(col, ref_cos))
+        sign = -1.0 if dot < 0.0 else 1.0
+        step_i = sign * float(col_norms[i])
+        cos_i = col / step_i
+        # Canonicalize -0.0 to 0.0 for clean round-trip equality
+        cos_i = np.where(cos_i == 0.0, 0.0, cos_i)
+        spatial_steps[i] = 0.0 if step_i == 0.0 else step_i
+        r_unit[:, i] = cos_i
+
+    try:
+        spatial_starts = np.linalg.solve(r_unit, origin)
+    except np.linalg.LinAlgError as err:
+        raise MincError('Spatial affine matrix is singular') from err
+    spatial_starts = np.where(spatial_starts == 0.0, 0.0, spatial_starts)
+
+    # Build per-dimension attribute dicts
+    spatial_pos = {ax: idx for idx, ax in enumerate(spatial_axes)}
+    hdr_zooms = header.get_zooms()
+    dimensions: dict[str, dict[str, ty.Any]] = {}
+    for ax, name in enumerate(dim_names):
+        length = shape_t[ax]
+        dim_dict: dict[str, ty.Any] = _deep_copy_meta(hdr_dims.get(name, {}))
+        dim_dict['length'] = length
+
+        if ax in spatial_pos:
+            sp_i = spatial_pos[ax]
+            if dim_dict.get('spacing') == 'irregular':
+                raise ValueError('Irregular spacing not supported')
+            dim_dict['spacing'] = 'regular__'
+            dim_dict.pop('offsets', None)
+            dim_dict.pop('widths', None)
+            dim_dict['step'] = float(spatial_steps[sp_i])
+            dim_dict['start'] = float(spatial_starts[sp_i])
+            dim_dict['direction_cosines'] = r_unit[:, sp_i].copy()
+            dim_dict.setdefault('class', 'sfreq__' if name.endswith('frequency') else 'spatial')
+            dim_dict.setdefault('alignment', 'centre')
+            dim_dict.setdefault('units', 'mm')
+            dim_dict.setdefault('varid', 'MINC standard variable')
+            dim_dict.setdefault('vartype', 'dimension____')
+            dim_dict.setdefault('version', 'MINC Version    1.0')
+        elif name == 'vector_dimension':
+            # libminc stores only length on vector_dimension (record dim)
+            dim_dict.pop('offsets', None)
+            dim_dict.pop('widths', None)
+        else:
+            # Handle irregular non-spatial dims if valid offsets match length
+            is_irreg = dim_dict.get('spacing') == 'irregular'
+            if is_irreg:
+                raw_off = dim_dict.get('offsets')
+                if raw_off is not None:
+                    off_arr = np.asarray(raw_off, dtype=np.float64)
+                    if off_arr.ndim == 1 and off_arr.shape[0] == length:
+                        dim_dict['offsets'] = off_arr.copy()
+                        dim_dict['dimorder'] = name
+                    else:
+                        is_irreg = False
+                        dim_dict.pop('offsets', None)
+                        dim_dict.pop('widths', None)
+                else:
+                    is_irreg = False
+                    dim_dict.pop('widths', None)
+                if is_irreg and 'widths' in dim_dict:
+                    w_arr = np.asarray(dim_dict['widths'], dtype=np.float64)
+                    if w_arr.ndim == 1 and w_arr.shape[0] == length:
+                        dim_dict['widths'] = w_arr.copy()
+                    else:
+                        dim_dict.pop('widths', None)
+            if not is_irreg:
+                dim_dict['spacing'] = 'regular__'
+                dim_dict.pop('offsets', None)
+                dim_dict.pop('widths', None)
+
+            zoom_val = float(hdr_zooms[ax]) if ax < len(hdr_zooms) else 1.0
+            if 'step' in dim_dict:
+                prev_step = _as_scalar_float(dim_dict['step'])
+                if abs(prev_step) != zoom_val and ax < len(hdr_zooms):
+                    step_ns = math.copysign(zoom_val, prev_step) if prev_step != 0.0 else zoom_val
+                else:
+                    step_ns = prev_step
+            else:
+                step_ns = zoom_val
+            dim_dict['step'] = 0.0 if step_ns == 0.0 else float(step_ns)
+            if 'start' in dim_dict:
+                st_ns = _as_scalar_float(dim_dict['start'])
+                dim_dict['start'] = 0.0 if st_ns == 0.0 else st_ns
+            else:
+                dim_dict['start'] = 0.0
+            dim_dict.setdefault('class', 'time___' if name == 'time' else 'user___')
+            dim_dict.setdefault('alignment', 'centre')
+            dim_dict.setdefault('units', 's' if name == 'time' else '')
+            dim_dict.setdefault('varid', 'MINC standard variable')
+            dim_dict.setdefault('vartype', 'dimension____')
+            dim_dict.setdefault('version', 'MINC Version    1.0')
+
+        dimensions[name] = dim_dict
+
+    return dim_names, spatial_axes, dimensions
+
+
+def _quantize_float_block(
+    arr_f: np.ndarray,
+    imin: float,
+    imax: float,
+    out_dtype: np.dtype[ty.Any],
+) -> np.ndarray:
+    """Linearly quantize a float64 block into integer ``out_dtype`` range."""
+    info = np.iinfo(out_dtype)
+    dmin = float(info.min)
+    dmax = float(info.max)
+    if imin == imax or arr_f.size == 0:
+        return np.full(arr_f.shape, info.min, dtype=out_dtype)
+    span = imax - imin
+    if np.isfinite(span) and span != 0.0:
+        t = (arr_f - imin) / span
+    else:
+        half_span = 0.5 * imax - 0.5 * imin
+        t = (0.5 * arr_f - 0.5 * imin) / half_span
+    q = dmin + t * (dmax - dmin)
+    # Map non-finite inputs deterministically before rounding/casting
+    q = np.where(np.isnan(arr_f), dmin, q)
+    q = np.where(np.isposinf(arr_f), dmax, q)
+    q = np.where(np.isneginf(arr_f), dmin, q)
+    np.rint(q, out=q)
+    np.clip(q, dmin, dmax, out=q)
+    return q.astype(out_dtype)
+
+
+def _validate_proxy_raw_scale(
+    raw_vr: npt.ArrayLike,
+    raw_scale: tuple[np.ndarray, tuple[str, ...], np.ndarray, tuple[str, ...]] | None,
+    shape: tuple[int, ...],
+    dim_names: tuple[str, ...],
+    out_dtype: np.dtype[ty.Any],
+) -> (
+    tuple[
+        np.ndarray,
+        tuple[np.ndarray, tuple[str, ...], np.ndarray, tuple[str, ...]],
+    ]
+    | None
+):
+    """Validate whether raw proxy integer voxels and scaling can be copied losslessly.
+
+    Returns normalized ``(valid_range, scale_info)`` ready for writing, or
+    ``None`` when the caller must fall back to quantizing scaled real values
+    (e.g. degenerate ``dmin == dmax``, out-of-dtype ``valid_range``, non-finite
+    bounds, or mismatched scaling array dimensions/shapes).
+    """
+    info = np.iinfo(out_dtype)
+    dmin = float(info.min)
+    dmax = float(info.max)
+
+    vr_arr = np.asarray(raw_vr, dtype=np.float64)
+    if vr_arr.shape != (2,) or not bool(np.all(np.isfinite(vr_arr))):
+        return None
+    raw_dmin, raw_dmax = float(vr_arr[0]), float(vr_arr[1])
+    if not (raw_dmin < raw_dmax and raw_dmin >= dmin and raw_dmax <= dmax):
+        return None
+    norm_vr = np.array([raw_dmin, raw_dmax], dtype=np.float64)
+
+    if raw_scale is None:
+        return (
+            norm_vr,
+            (
+                np.array(0.0, dtype=np.float64),
+                (),
+                np.array(1.0, dtype=np.float64),
+                (),
+            ),
+        )
+
+    def _norm_one_scale(
+        arr_in: npt.ArrayLike,
+        dims_in: Sequence[str],
+    ) -> tuple[np.ndarray, tuple[str, ...]] | None:
+        arr = np.asarray(arr_in, dtype=np.float64)
+        dims = tuple(str(d) for d in dims_in)
+        if arr.size == 0 or not bool(np.all(np.isfinite(arr))):
+            return None
+        if arr.ndim == 0:
+            if len(dims) != 0:
+                return None
+            return np.array(float(arr.item()), dtype=np.float64), ()
+        if arr.size == 1:
+            if len(dims) == 0:
+                return np.array(float(arr.item()), dtype=np.float64), ()
+            if (
+                len(dims) != arr.ndim
+                or len(set(dims)) != len(dims)
+                or any(d not in dim_names for d in dims)
+                or tuple(shape[dim_names.index(d)] for d in dims) != arr.shape
+            ):
+                return None
+            return np.array(float(arr.item()), dtype=np.float64), ()
+        if len(dims) == 0:
+            if arr.ndim > len(dim_names):
+                return None
+            dims = dim_names[: arr.ndim]
+        if (
+            len(dims) != arr.ndim
+            or len(set(dims)) != len(dims)
+            or any(d not in dim_names for d in dims)
+            or tuple(shape[dim_names.index(d)] for d in dims) != arr.shape
+        ):
+            return None
+        return arr, dims
+
+    imin_a, imin_d, imax_a, imax_d = raw_scale
+    imin_norm = _norm_one_scale(imin_a, imin_d)
+    imax_norm = _norm_one_scale(imax_a, imax_d)
+    if imin_norm is None or imax_norm is None:
+        return None
+    return norm_vr, (imin_norm[0], imin_norm[1], imax_norm[0], imax_norm[1])
+
+
+def _quantize_minc_data(
+    data: npt.ArrayLike,
+    out_dtype: npt.DTypeLike,
+    dim_names: tuple[str, ...],
+    volume_class: str,
+    *,
+    supported_dtypes: frozenset[np.dtype[ty.Any]] = _MINC2_SUPPORTED_DTYPES,
+    proxy_raw: tuple[
+        np.ndarray,
+        np.ndarray,
+        tuple[np.ndarray, tuple[str, ...], np.ndarray, tuple[str, ...]] | None,
+    ]
+    | None = None,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    tuple[np.ndarray, tuple[str, ...], np.ndarray, tuple[str, ...]] | None,
+]:
+    """Prepare voxel payload, ``valid_range``, and scaling arrays for MINC writing.
+
+    Parameters
+    ----------
+    data : array-like
+        Scaled voxel array (unused when ``proxy_raw`` provides lossless raw
+        integer voxels).
+    out_dtype : numpy dtype specifier
+        Requested storage dtype (must belong to ``supported_dtypes``).
+    dim_names : tuple of str
+        File-order dimension names matching the data shape.
+    volume_class : str
+        Effective MINC volume class (``'real___'``, ``'integer'``, ``'label__'``,
+        or ``'complex'``).
+    supported_dtypes : frozenset of np.dtype, optional
+        Allowed native storage dtypes.
+    proxy_raw : tuple or None, optional
+        Optional ``(raw_unscaled, valid_range, scale_info)`` fast-path tuple
+        from an existing :class:`MincImageArrayProxy` with matching integer
+        storage dtype to preserve raw voxels and per-slice scaling losslessly.
+
+    Returns
+    -------
+    stored : ndarray
+        Little-endian array ready to write to the HDF5 dataset (structured
+        ``('real', 'imag')`` compound for ``complex``).
+    valid_range : (2,) float64 ndarray
+        Validated ``[vmin, vmax]`` range attribute for the image dataset.
+    scale_info : tuple or None
+        ``(imin_arr, imin_dims, imax_arr, imax_dims)`` for ``MI_CLASS_REAL``,
+        or ``None`` for non-real classes (``integer``, ``label__``, ``complex``).
+    """
+    try:
+        dt_in = np.dtype(out_dtype)
+    except TypeError as err:
+        raise HeaderDataError(f'Invalid data dtype {out_dtype!r}') from err
+    if dt_in.names is not None or dt_in.newbyteorder('=') not in supported_dtypes:
+        raise HeaderDataError(f'Data dtype {dt_in} is not supported for MINC writing')
+    dt = dt_in.newbyteorder('<')
+
+    # Complex storage: HDF5 compound [('real', '<f4'|'<f8'), ('imag', '<f4'|'<f8')]
+    if volume_class == 'complex' or np.issubdtype(dt, np.complexfloating):
+        if not np.issubdtype(dt, np.complexfloating):
+            raise HeaderDataError(f'Complex volume class requires complex dtype, got {dt}')
+        arr_c = np.asarray(data, dtype=dt)
+        base_f = np.dtype('<f4') if dt.itemsize == 8 else np.dtype('<f8')
+        comp_dt = np.dtype([('real', base_f), ('imag', base_f)])
+        stored = np.empty(arr_c.shape, dtype=comp_dt)
+        stored['real'] = arr_c.real
+        stored['imag'] = arr_c.imag
+        finfo = np.finfo(base_f)
+        vr = np.array([float(-finfo.max), float(finfo.max)], dtype=np.float64)
+        return stored, vr, None
+
+    # Floating-point storage: store unscaled, preserving NaNs/values
+    if np.issubdtype(dt, np.floating):
+        arr_raw = np.asarray(data)
+        if np.issubdtype(arr_raw.dtype, np.complexfloating):
+            raise WriterError(f'Cannot cast complex data to real floating dtype {dt}')
+        arr_flt = arr_raw.astype(dt, copy=False)
+        finite = arr_flt[np.isfinite(arr_flt)]
+        if finite.size > 0:
+            vmin = float(np.min(finite))
+            vmax = float(np.max(finite))
+            vr = np.array([vmin, vmax], dtype=np.float64)
+        else:
+            vr = np.array([0.0, 1.0], dtype=np.float64)
+        if volume_class == 'real___':
+            scale_info = (
+                np.array(vr[0], dtype=np.float64),
+                (),
+                np.array(vr[1], dtype=np.float64),
+                (),
+            )
+            return arr_flt, vr, scale_info
+        return arr_flt, vr, None
+
+    # Integer storage
+    info = np.iinfo(dt)
+    dmin = float(info.min)
+    dmax = float(info.max)
+    vr = np.array([dmin, dmax], dtype=np.float64)
+
+    # Unscaled integer / label classes (no image-min / image-max)
+    if volume_class in ('integer', 'label__'):
+        arr = np.asarray(data)
+        if arr.size == 0:
+            return np.empty(arr.shape, dtype=dt), vr, None
+        if np.issubdtype(arr.dtype, np.complexfloating):
+            raise WriterError(f'Cannot cast complex data to integer dtype {dt}')
+        if np.issubdtype(arr.dtype, np.integer) or arr.dtype == np.bool_:
+            if int(np.min(arr)) < info.min or int(np.max(arr)) > info.max:
+                raise WriterError(
+                    f'Data values outside range [{info.min}, {info.max}] for dtype {dt}'
+                )
+            return arr.astype(dt, copy=False), vr, None
+        arr_f = np.asarray(arr, dtype=np.float64)
+        if not np.all(np.isfinite(arr_f)):
+            raise WriterError(f'Cannot store non-finite values in integer dtype {dt}')
+        rounded = np.rint(arr_f)
+        if float(np.min(rounded)) < dmin or float(np.max(rounded)) > dmax:
+            raise WriterError(f'Data values outside range [{info.min}, {info.max}] for dtype {dt}')
+        return rounded.astype(dt), vr, None
+
+    # MI_CLASS_REAL with integer storage
+    # Lossless fast path from existing MincImageArrayProxy with matching integer dtype
+    if proxy_raw is not None:
+        raw_arr, raw_vr, raw_scale = proxy_raw
+        raw_arr_dt = np.asarray(raw_arr, dtype=dt)
+        validated = _validate_proxy_raw_scale(raw_vr, raw_scale, raw_arr_dt.shape, dim_names, dt)
+        if validated is not None:
+            norm_vr, norm_scale = validated
+            return raw_arr_dt, norm_vr, norm_scale
+
+    arr = np.asarray(data)
+    if arr.size == 0:
+        return (
+            np.empty(arr.shape, dtype=dt),
+            vr,
+            (
+                np.array(0.0, dtype=np.float64),
+                (),
+                np.array(1.0, dtype=np.float64),
+                (),
+            ),
+        )
+    if np.issubdtype(arr.dtype, np.complexfloating):
+        raise WriterError(f'Cannot cast complex data to integer dtype {dt}')
+
+    # Exact integer identity preservation when integer/bool data fits in target dtype
+    if (
+        (np.issubdtype(arr.dtype, np.integer) or arr.dtype == np.bool_)
+        and int(np.min(arr)) >= info.min
+        and int(np.max(arr)) <= info.max
+    ):
+        return (
+            arr.astype(dt, copy=False),
+            vr,
+            (
+                np.array(dmin, dtype=np.float64),
+                (),
+                np.array(dmax, dtype=np.float64),
+                (),
+            ),
+        )
+
+    arr_f = np.asarray(arr, dtype=np.float64)
+    finite_mask = np.isfinite(arr_f)
+    if not np.any(finite_mask):
+        return (
+            np.full(arr_f.shape, info.min, dtype=dt),
+            vr,
+            (
+                np.array(0.0, dtype=np.float64),
+                (),
+                np.array(1.0, dtype=np.float64),
+                (),
+            ),
+        )
+
+    finite_vals = arr_f[finite_mask]
+    gmin = float(np.min(finite_vals))
+    gmax = float(np.max(finite_vals))
+
+    # Exact integer identity preservation for finite integer-valued float arrays fitting in dtype
+    if (
+        bool(np.all(finite_mask))
+        and gmin >= dmin
+        and gmax <= dmax
+        and bool(np.array_equal(arr_f, np.trunc(arr_f)))
+    ):
+        return (
+            arr_f.astype(dt),
+            vr,
+            (
+                np.array(dmin, dtype=np.float64),
+                (),
+                np.array(dmax, dtype=np.float64),
+                (),
+            ),
+        )
+
+    if gmin == gmax:
+        return (
+            np.full(arr_f.shape, info.min, dtype=dt),
+            vr,
+            (
+                np.array(gmin, dtype=np.float64),
+                (),
+                np.array(gmax, dtype=np.float64),
+                (),
+            ),
+        )
+
+    # Use per-slice scaling along axis 0 when slice dynamic range varies sharply
+    use_slice_scaling = False
+    grange = gmax - gmin
+    smins: np.ndarray | None = None
+    smaxs: np.ndarray | None = None
+    if arr_f.ndim >= 3 and arr_f.shape[0] > 1 and np.isfinite(grange) and grange > 0.0:
+        n_slices = arr_f.shape[0]
+        smins = np.empty(n_slices, dtype=np.float64)
+        smaxs = np.empty(n_slices, dtype=np.float64)
+        for idx in range(n_slices):
+            sl = arr_f[idx]
+            sl_fin = sl[np.isfinite(sl)]
+            if sl_fin.size > 0:
+                smins[idx] = float(np.min(sl_fin))
+                smaxs[idx] = float(np.max(sl_fin))
+            else:
+                smins[idx] = 0.0
+                smaxs[idx] = 0.0
+        spans = smaxs - smins
+        pos_spans = spans[spans > 0.0]
+        if pos_spans.size > 0 and (grange / float(np.min(pos_spans))) > _SLICE_SCALE_DYNAMIC_RATIO:
+            use_slice_scaling = True
+
+    if use_slice_scaling:
+        assert smins is not None and smaxs is not None
+        stored = np.empty(arr_f.shape, dtype=dt)
+        for idx in range(arr_f.shape[0]):
+            stored[idx] = _quantize_float_block(
+                arr_f[idx], float(smins[idx]), float(smaxs[idx]), dt
+            )
+        scale_dims = (dim_names[0],)
+        return stored, vr, (smins, scale_dims, smaxs, scale_dims)
+
+    stored = _quantize_float_block(arr_f, gmin, gmax, dt)
+    return (
+        stored,
+        vr,
+        (
+            np.array(gmin, dtype=np.float64),
+            (),
+            np.array(gmax, dtype=np.float64),
+            (),
+        ),
+    )
 
 
 class _NoCloseWrapper:
@@ -1135,6 +1731,41 @@ class MincHeader(SpatialHeader):
         self._labels = None if labels is None else {int(k): str(v) for k, v in labels.items()}
 
     @classmethod
+    def from_header(
+        klass,
+        header: ty.Any = None,
+    ) -> Self:
+        """Create a header of this class from another header.
+
+        When converting between :class:`~nibabel.minc1.Minc1Header` and
+        :class:`~nibabel.minc2.Minc2Header`, all normalized MINC metadata
+        (``dim_names``, ``dimensions``, ``global_attrs``, ``info``, ``labels``,
+        ``affine``, ``zooms``) is preserved.
+        """
+        if header is None:
+            return klass()
+        if type(header) is klass:
+            return header.copy()
+        if isinstance(header, MincHeader):
+            raw_dt = header.get_data_dtype()
+            native_dt = raw_dt.newbyteorder('=') if raw_dt.names is None else raw_dt
+            if native_dt.names is not None or native_dt not in klass._supported_dtypes:
+                raise HeaderDataError(f'Data dtype {raw_dt} is not supported by {klass.__name__}')
+            return klass._from_raw_fields(
+                data_dtype=native_dt,
+                shape=header.get_data_shape(),
+                zooms=header.get_zooms(),
+                affine=header._affine,
+                dim_names=header._dim_names,
+                spatial_axes=header._spatial_axes,
+                dimensions=header._dimensions,
+                global_attrs=header._global_attrs,
+                info=header._info,
+                labels=header._labels,
+            )
+        return super().from_header(header)
+
+    @classmethod
     def _from_raw_fields(
         klass,
         *,
@@ -1429,6 +2060,19 @@ class _MincBaseImage(SpatialImage, SerializableImage):
 
     ImageArrayProxy: type[MincImageArrayProxy] = MincImageArrayProxy
 
+    def __init__(
+        self,
+        dataobj: ArrayLike,
+        affine: np.ndarray | None,
+        header: FileBasedHeader | ty.Mapping | None = None,
+        extra: ty.Mapping | None = None,
+        file_map: FileMap | None = None,
+        dtype: npt.DTypeLike | None = None,
+    ) -> None:
+        super().__init__(dataobj, affine, header=header, extra=extra, file_map=file_map)
+        if dtype is not None:
+            self.set_data_dtype(dtype)
+
     def _affine2header(self) -> None:
         """Update header affine and spatial-axis zooms from ``self._affine``."""
         assert self._affine is not None
@@ -1447,8 +2091,8 @@ class _MincBaseImage(SpatialImage, SerializableImage):
         file_map = self.filespec_to_file_map(filename)
         if not self.rw:
             raise NotImplementedError(f'Writing {self.__class__.__name__} is not supported')
+        self.to_file_map(file_map=file_map, **kwargs)
         self.file_map = file_map
-        self.to_file_map(**kwargs)
 
     @classmethod
     def _build_from_minc_file(
