@@ -37,8 +37,8 @@ class _BuildCache:
         self.rows_per_buf = max(1, self.bytes_per_buf // bytes_per_row)
 
     def update_seq(self, arr_seq):
-        arr_seq._offsets = np.array(self.offsets)
-        arr_seq._lengths = np.array(self.lengths)
+        arr_seq._offsets = np.array(self.offsets, dtype=np.intp)
+        arr_seq._lengths = np.array(self.lengths, dtype=np.intp)
 
 
 def _define_operators(cls):
