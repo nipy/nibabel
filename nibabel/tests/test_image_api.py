@@ -37,7 +37,7 @@ import numpy as np
 from ..optpkg import optional_package
 
 _, have_scipy, _ = optional_package('scipy')
-_, have_h5py, _ = optional_package('h5py')
+_, have_h5py, _ = optional_package('h5py', min_version='3.11')
 
 import unittest
 
@@ -159,9 +159,12 @@ class GenericImageAPI(ValidateAPI):
         if not self.can_save:
             raise unittest.SkipTest
         img = imaker()
-        img.set_data_dtype(
-            np.float32 if img.get_data_dtype().kind != 'c' else np.complex64
-        )  # to avoid rounding in load / save
+        storable = getattr(self, 'storable_dtypes', ())
+        if img.get_data_dtype().kind == 'c':
+            rt_dtype = np.complex128 if np.complex128 in storable else np.complex64
+        else:
+            rt_dtype = np.float64 if np.float64 in storable else np.float32
+        img.set_data_dtype(rt_dtype)  # to avoid rounding in load / save
         # Make sure the object does not have a file_map
         img.file_map = None
         # The bytesio_round_trip helper tests bytesio load / save via file_map
@@ -476,6 +479,7 @@ class DataInterfaceMixin(GetSetDtypeMixin):
                 img.__class__.from_filename(fname, mmap='invalid')
             del rt_img  # to allow windows to delete the directory
 
+    @pytest.mark.thread_unsafe
     def validate_get_fdata_complex(self, imaker, params):
         img = imaker()
         for dtype in (np.complex64, np.complex128):
@@ -781,6 +785,7 @@ class DtypeOverrideMixin(GetSetDtypeMixin):
                 rt_img = img.__class__.from_filename(fname)
                 assert rt_img.get_data_dtype() == dtype
                 assert img.get_data_dtype() == orig_dtype
+                del rt_img  # allow Windows to overwrite and remove file
 
 
 class ImageHeaderAPI(MakeImageAPI):
@@ -900,14 +905,64 @@ class TestMinc1API(ImageHeaderAPI):
         assert hdr_rt == hdr
 
 
-class TestMinc2API(TestMinc1API):
-    def setup_method(self):
-        if not have_h5py:
-            raise unittest.SkipTest('Need h5py for these tests')
-
+@pytest.mark.skipif(not have_h5py, reason='Need h5py >= 3.11 for these tests')
+class TestMinc2API(ImageHeaderAPI, SerializeMixin, DtypeOverrideMixin):
     klass = image_maker = Minc2Image
     loader = minc2.load
     example_images = MINC2_EXAMPLE_IMAGES
+    example_shapes = ((2, 3, 4), (2, 3, 4, 5))  # MINC requires >= 3D to save
+    storable_dtypes = (
+        np.uint8,
+        np.int16,
+        np.int32,
+        np.float32,
+        np.float64,
+        np.complex64,
+    )
+    has_scaling = True
+    can_save = have_h5py
+    standard_extension = '.mnc'
+
+    def validate_minc_header_protocol(self, imaker, params):
+        img = imaker()
+        hdr = img.header
+        assert hdr == hdr.copy()
+        assert isinstance(str(hdr), str)
+        assert isinstance(repr(hdr), str)
+        stream = io.BytesIO()
+        hdr_for_io = hdr.copy()
+        hdr_for_io.write_to(stream)
+        assert not stream.closed
+        stream.seek(0)
+        hdr_rt = self.klass.header_class.from_fileobj(stream)
+        assert not stream.closed
+        assert hdr_rt == hdr_for_io
+        if not params['is_proxy']:
+            return
+        fname = img.get_filename()
+        if fname is None:
+            return
+        raw_bytes = pathlib.Path(fname).read_bytes()
+        file_stream = io.BytesIO(raw_bytes)
+        hdr_file = self.klass.header_class.from_fileobj(file_stream)
+        assert not file_stream.closed
+        assert hdr_file == hdr
+
+
+def test_minc2_api_no_h5py_behavior():
+    """Verify Minc2Image API flags and read-only behavior when h5py is absent."""
+    assert TestMinc1API.can_save is False
+    assert TestMinc2API.can_save is have_h5py
+    assert Minc2Image.rw is have_h5py
+    if not have_h5py:
+        arr = np.arange(24, dtype=np.float32).reshape((2, 3, 4))
+        img = Minc2Image(arr, np.eye(4))
+        assert img.shape == (2, 3, 4)
+        assert_array_equal(img.get_fdata(), arr)
+        with pytest.raises(ImportError, match=r'nibabel\[minc2\]'):
+            img.to_bytes()
+        with pytest.raises(ImportError, match=r'nibabel\[minc2\]'):
+            img.to_stream(io.BytesIO())
 
 
 class TestPARRECAPI(LoadImageAPI):

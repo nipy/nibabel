@@ -1299,7 +1299,8 @@ def test_minc1_header_and_image_edge_cases(tmp_path, monkeypatch):
         rw = True
 
         def to_file_map(self, file_map=None, **kwargs):
-            called.append((self.file_map['image'].filename, kwargs))
+            fmap = self.file_map if file_map is None else file_map
+            called.append((fmap['image'].filename, kwargs))
 
     wimg = _WritableMinc1(arr, np.eye(4))
     out_path = tmp_path / 'out.mnc'
