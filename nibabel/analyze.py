@@ -84,6 +84,8 @@ constrain the affine.
 
 from __future__ import annotations
 
+import typing as ty
+
 import numpy as np
 
 from .arrayproxy import ArrayProxy
@@ -101,6 +103,9 @@ from .volumeutils import (
     swapped_code,
 )
 from .wrapstruct import LabeledWrapStruct
+
+if ty.TYPE_CHECKING:
+    from .filename_parser import ExtensionSpec
 
 # Sub-parts of standard analyze header from
 # Mayo dbh.h file
@@ -899,7 +904,7 @@ class AnalyzeImage(SpatialImage):
     header_class: type[AnalyzeHeader] = AnalyzeHeader
     header: AnalyzeHeader
     _meta_sniff_len = header_class.sizeof_hdr
-    files_types: tuple[tuple[str, str], ...] = (('image', '.img'), ('header', '.hdr'))
+    files_types: tuple[ExtensionSpec, ...] = (('image', '.img'), ('header', '.hdr'))
     valid_exts: tuple[str, ...] = ('.img', '.hdr')
     _compressed_suffixes: tuple[str, ...] = ('.gz', '.bz2', '.zst')
 

@@ -370,7 +370,7 @@ class WrapStruct:
         return '\n'.join([report.message for report in reports if report.message])
 
     @classmethod
-    def guessed_endian(self, mapping):
+    def guessed_endian(self, mapping, /):
         """Guess intended endianness from mapping-like ``mapping``
 
         Parameters

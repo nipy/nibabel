@@ -381,10 +381,10 @@ class NiftiExtension(ty.Generic[T]):
     # Subclasses may implement these methods to provide an alternative
     # view of the extension content. If left unimplemented, the content
     # must be bytes and is not modified.
-    def _mangle(self, obj: T) -> bytes:
+    def _mangle(self, obj: T, /) -> bytes:
         raise NotImplementedError
 
-    def _unmangle(self, content: bytes) -> T:
+    def _unmangle(self, content: bytes, /) -> T:
         raise NotImplementedError
 
     def _sync(self) -> None:
@@ -506,7 +506,7 @@ class Nifti1Extension(NiftiExtension[T]):
 
     code = 0  # Default to unknown extension
 
-    def _unmangle(self, value: bytes) -> T:
+    def _unmangle(self, value: bytes, /) -> T:
         """Convert the extension content into its runtime representation.
 
         The default implementation does nothing at all.
@@ -527,7 +527,7 @@ class Nifti1Extension(NiftiExtension[T]):
         """
         return value  # type: ignore[return-value]
 
-    def _mangle(self, value: T) -> bytes:
+    def _mangle(self, value: T, /) -> bytes:
         """Convert the extension content into NIfTI file header representation.
 
         The default implementation does nothing at all.
