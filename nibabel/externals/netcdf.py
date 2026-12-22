@@ -460,13 +460,9 @@ class netcdf_file:
             self.fp.write(NC_VARIABLE)
             self._pack_int(len(self.variables))
 
-            # Sort variable names non-recs first, then recs.
-            def sortkey(n):
-                v = self.variables[n]
-                if v.isrec:
-                    return (-1,)
-                return v._shape
-            variables = sorted(self.variables, key=sortkey, reverse=True)
+            # Preserve variable definition order within non-record and record
+            # groups, keeping fixed-size variables before record variables.
+            variables = sorted(self.variables, key=lambda n: self.variables[n].isrec)
 
             # Set the metadata for all variables.
             for name in variables:
@@ -509,7 +505,8 @@ class netcdf_file:
             if rec_vars > 1:
                 vsize += -vsize % 4
         self.variables[name].__dict__['_vsize'] = vsize
-        self._pack_int(vsize)
+        packed_vsize = 0xFFFFFFFF if vsize >= (1 << 32) - 4 else vsize
+        self._pack_uint32(packed_vsize)
 
         # Pack a bogus begin, and set the real value later.
         self.variables[name].__dict__['_begin'] = self.fp.tell()
@@ -563,37 +560,105 @@ class netcdf_file:
         self.fp.write(encoded_fill_value * num_fills)
 
     def _write_att_values(self, values):
-        if hasattr(values, 'dtype'):
-            nc_type = REVERSE[values.dtype.char, values.dtype.itemsize]
-        else:
-            types = [(int, NC_INT), (float, NC_FLOAT), (str, NC_CHAR)]
-
-            # bytes index into scalars in py3k. Check for "string" types
-            if isinstance(values, (str, bytes)):
-                sample = values
-            else:
+        raw_bytes = None
+        if isinstance(values, (bytes, bytearray, np.bytes_)):
+            raw_bytes = bytes(values)
+            nc_type = NC_CHAR
+        elif isinstance(values, (str, np.str_)):
+            text = str(values)
+            try:
+                raw_bytes = text.encode('latin1')
+            except UnicodeEncodeError:
+                raw_bytes = text.encode('utf-8')
+            nc_type = NC_CHAR
+        elif hasattr(values, 'dtype'):
+            dt = values.dtype
+            if dt.kind == 'S':
+                raw_bytes = values.tobytes()
+                nc_type = NC_CHAR
+            elif dt.kind == 'U':
+                text = ''.join(str(x) for x in asarray(values).flat)
                 try:
-                    sample = values[0]  # subscriptable?
-                except TypeError:
-                    sample = values     # scalar
+                    raw_bytes = text.encode('latin1')
+                except UnicodeEncodeError:
+                    raw_bytes = text.encode('utf-8')
+                nc_type = NC_CHAR
+            elif dt.kind in ('i', 'u'):
+                if dt.kind == 'i' and (dt.char, dt.itemsize) in REVERSE:
+                    nc_type = REVERSE[dt.char, dt.itemsize]
+                else:
+                    arr = asarray(values)
+                    if arr.size > 0:
+                        imin = int(np.min(arr))
+                        imax = int(np.max(arr))
+                        if imin < -(1 << 31) or imax >= (1 << 31):
+                            raise ValueError(
+                                f"NetCDF 3 integer attribute values [{imin}, {imax}] "
+                                "are outside 32-bit signed integer range"
+                            )
+                    nc_type = NC_INT
+            elif dt.kind == 'b':
+                nc_type = NC_INT
+            elif (dt.char, dt.itemsize) in REVERSE:
+                nc_type = REVERSE[dt.char, dt.itemsize]
+            else:
+                raise ValueError(f"NetCDF 3 does not support attribute type {dt}")
+        elif isinstance(values, (bool, int)):
+            iv = int(values)
+            if iv < -(1 << 31) or iv >= (1 << 31):
+                raise ValueError(
+                    f"NetCDF 3 integer attribute value {iv} is outside "
+                    "32-bit signed integer range"
+                )
+            nc_type = NC_INT
+        elif isinstance(values, float):
+            nc_type = NC_DOUBLE
+        else:
+            try:
+                sample = values[0]  # subscriptable?
+            except TypeError:
+                raise ValueError(
+                    f"NetCDF 3 does not support attribute value {values!r}"
+                ) from None
+            except IndexError:
+                raw_bytes = b''
+                nc_type = NC_CHAR
+            else:
+                if isinstance(sample, (bytes, bytearray, np.bytes_, str, np.str_)):
+                    parts = []
+                    for item in values:
+                        if isinstance(item, (bytes, bytearray, np.bytes_)):
+                            parts.append(bytes(item))
+                        else:
+                            s = str(item)
+                            try:
+                                parts.append(s.encode('latin1'))
+                            except UnicodeEncodeError:
+                                parts.append(s.encode('utf-8'))
+                    raw_bytes = b''.join(parts)
+                    nc_type = NC_CHAR
+                else:
+                    self._write_att_values(asarray(values))
+                    return
 
-            for class_, nc_type in types:
-                if isinstance(sample, class_):
-                    break
+        if nc_type == NC_CHAR:
+            self.fp.write(NC_CHAR)
+            if raw_bytes is None:
+                raw_bytes = b''
+            if len(raw_bytes) == 0:
+                raw_bytes = b'\x00'
+            nelems = len(raw_bytes)
+            self._pack_int(nelems)
+            self.fp.write(raw_bytes)
+            self.fp.write(b'\x00' * (-nelems % 4))  # pad
+            return
 
         typecode, size = TYPEMAP[nc_type]
         dtype_ = f'>{typecode}'
-        # asarray() dies with bytes and '>c' in py3k. Change to 'S'
-        dtype_ = 'S' if dtype_ == '>c' else dtype_
-
         values = asarray(values, dtype=dtype_)
 
         self.fp.write(nc_type)
-
-        if values.dtype.char == 'S':
-            nelems = values.itemsize
-        else:
-            nelems = values.size
+        nelems = values.size
         self._pack_int(nelems)
 
         if not values.shape and (values.dtype.byteorder == '<' or
@@ -786,13 +851,16 @@ class netcdf_file:
 
     def _pack_begin(self, begin):
         if self.version_byte == 1:
-            self._pack_int(begin)
+            self._pack_uint32(begin)
         elif self.version_byte == 2:
             self._pack_int64(begin)
 
     def _pack_int(self, value):
         self.fp.write(array(value, '>i').tobytes())
     _pack_int32 = _pack_int
+
+    def _pack_uint32(self, value):
+        self.fp.write(array(value, '>I').tobytes())
 
     def _unpack_int(self):
         return int(frombuffer(self.fp.read(4), '>i')[0])
@@ -961,7 +1029,10 @@ class netcdf_variable:
             # of NumPy still supported by scipy contains the fix for #1622.
             raise RuntimeError("variable is not writeable")
 
-        self.data[:] = value
+        if self.data.ndim == 0:
+            self.data[()] = value
+        else:
+            self.data[:] = value
 
     def typecode(self):
         """
