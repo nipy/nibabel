@@ -298,6 +298,20 @@ def test_write_annot_fill_ctab():
         assert names2 == names
 
 
+@pytest.mark.parametrize('annotation', [-1, 2, 4])
+def test_read_annot_id_missing_from_color_table(tmp_path, annotation):
+    path = tmp_path / 'missing.annot'
+    ctab = np.array([[1, 0, 0, 0], [3, 0, 0, 0]], dtype=np.int32)
+    write_annot(path, np.array([0, 1, -1]), ctab, [b'one', b'three'])
+    with path.open('r+b') as f:
+        f.seek(8)  # vertex count, first vertex number, then its annotation value
+        f.write(struct.pack('>i', annotation))
+
+    assert np.array_equal(read_annot(path, orig_ids=True)[0], [annotation, 3, 0])
+    with pytest.raises(ValueError, match='color table'):
+        read_annot(path)
+
+
 @pytest.mark.thread_unsafe
 def test_read_annot_old_format():
     """Test reading an old-style .annot file."""
