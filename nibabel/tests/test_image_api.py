@@ -883,6 +883,22 @@ class TestMinc1API(ImageHeaderAPI):
         gc.collect()
         assert not stream.closed
 
+    def validate_minc_header_protocol(self, imaker, params):
+        img = imaker()
+        hdr = img.header
+        assert hdr == hdr.copy()
+        assert isinstance(str(hdr), str)
+        assert isinstance(repr(hdr), str)
+        if not params['is_proxy']:
+            return
+        fname = img.get_filename()
+        assert fname is not None
+        raw_bytes = pathlib.Path(fname).read_bytes()
+        stream = io.BytesIO(raw_bytes)
+        hdr_rt = self.klass.header_class.from_fileobj(stream)
+        assert not stream.closed
+        assert hdr_rt == hdr
+
 
 class TestMinc2API(TestMinc1API):
     def setup_method(self):

@@ -40,7 +40,7 @@ from numpy.testing import assert_allclose, assert_array_equal
 
 from .. import ecat, minc1, minc2, parrec
 from ..analyze import AnalyzeHeader
-from ..arrayproxy import ArrayProxy, is_proxy
+from ..arrayproxy import ArrayProxy, is_proxy, reshape_dataobj
 from ..casting import have_binary128, sctypes
 from ..externals.netcdf import netcdf_file
 from ..freesurfer.mghformat import MGHHeader
@@ -398,7 +398,11 @@ class TestMinc1API(_TestProxyAPI):
     def _func_dict(self, eg_fname, eg_shape):
         eg_path = pjoin(DATA_PATH, eg_fname)
         with self.opener(eg_path) as mnc_obj:
-            arr_out = self.file_class(mnc_obj).get_scaled_data()
+            mnc_file = self.file_class(mnc_obj)
+            arr_out = mnc_file.get_scaled_data()
+            arr_unscaled = mnc_file.get_unscaled_data()
+            dtype = mnc_file.get_data_dtype()
+            del mnc_file
         with open(eg_path, 'rb') as f:
             raw_bytes = f.read()
 
@@ -406,7 +410,49 @@ class TestMinc1API(_TestProxyAPI):
             img = self.module.load(eg_path)
             return img.dataobj, BytesIO(raw_bytes), img.header
 
-        return (eg_func, dict(shape=eg_shape, dtype_out=np.float64, arr_out=arr_out))
+        return (
+            eg_func,
+            dict(
+                shape=eg_shape,
+                dtype=dtype,
+                dtype_out=np.float64,
+                arr_out=arr_out,
+                arr_unscaled=arr_unscaled,
+            ),
+        )
+
+    @pytest.mark.thread_unsafe
+    def validate_dtype(self, pmaker, params):
+        prox, fio, hdr = pmaker()
+        assert_dt_equal(prox.dtype, params['dtype'])
+        with pytest.raises(AttributeError):
+            prox.dtype = np.dtype(prox.dtype)
+
+    @pytest.mark.thread_unsafe
+    def validate_get_unscaled(self, pmaker, params):
+        prox, fio, hdr = pmaker()
+        unscaled = prox.get_unscaled()
+        assert_dt_equal(unscaled.dtype, params['dtype'])
+        assert unscaled.shape == params['shape']
+        assert_array_equal(unscaled, params['arr_unscaled'])
+        # Returned array must be an isolated copy
+        unscaled[:] = 0
+        assert_array_equal(prox.get_unscaled(), params['arr_unscaled'])
+
+    @pytest.mark.thread_unsafe
+    def validate_copy_and_reshape(self, pmaker, params):
+        prox, fio, hdr = pmaker()
+        copied = prox.copy()
+        assert copied is not prox
+        assert copied.shape == params['shape']
+        assert_dt_equal(copied.dtype, params['dtype'])
+        assert_array_equal(np.asarray(copied), params['arr_out'])
+
+        flat = reshape_dataobj(prox, (-1,))
+        assert flat.is_proxy
+        assert flat.shape == (int(np.prod(params['shape'])),)
+        assert_array_equal(np.asarray(flat), params['arr_out'].reshape(-1))
+        assert_array_equal(flat.get_unscaled(), params['arr_unscaled'].reshape(-1))
 
     def obj_params(self):
         """Iterator returning (``proxy_creator``, ``proxy_params``) pairs

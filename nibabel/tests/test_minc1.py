@@ -10,6 +10,9 @@
 import bz2
 import gc
 import gzip
+import subprocess
+import sys
+import warnings
 from io import BytesIO
 from os.path import join as pjoin
 from pathlib import Path
@@ -18,14 +21,23 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
-from .. import Nifti1Image, as_closest_canonical, load, minc1
+from .. import Nifti1Image, _mincbase, as_closest_canonical, load, minc1
 from .._compression import HAVE_ZSTD, zstd
+from ..arrayproxy import reshape_dataobj
+from ..casting import sctypes_aliases
 from ..externals.netcdf import netcdf_file
 from ..filebasedimages import ImageFileError
 from ..fileholders import FileHolder, FileHolderError
 from ..filename_parser import _stringify_path
-from ..minc1 import Minc1File, Minc1Header, Minc1Image, MincError, MincHeader
-from ..spatialimages import HeaderDataError
+from ..minc1 import (
+    Minc1File,
+    Minc1Header,
+    Minc1Image,
+    MincError,
+    MincHeader,
+    MincImageArrayProxy,
+)
+from ..spatialimages import HeaderDataError, SpatialHeader, supported_np_types
 from ..testing import assert_data_similar, data_path
 from . import test_spatialimages as tsi
 from .test_fileslice import slicer_samples
@@ -125,7 +137,11 @@ def _make_minc1(
     *,
     dims=('zspace', 'yspace', 'xspace'),
     dim_attrs=None,
+    dim_offsets=None,
+    dim_widths=None,
     omit_dim_vars=(),
+    global_attrs=None,
+    info_vars=None,
     signtype=_OMIT,
     nc_typecode=None,
     valid_range=_OMIT,
@@ -146,6 +162,10 @@ def _make_minc1(
     arr = np.asarray(data)
     assert len(dims) == arr.ndim
     dim_attrs = dim_attrs or {}
+    dim_offsets = dim_offsets or {}
+    dim_widths = dim_widths or {}
+    global_attrs = global_attrs or {}
+    info_vars = info_vars or {}
 
     if nc_typecode is None:
         dt = arr.dtype
@@ -163,17 +183,34 @@ def _make_minc1(
             signtype = b'unsigned' if np.issubdtype(dt, np.unsignedinteger) else b'signed__'
 
     with netcdf_file(str(path), 'w', version=version) as nc:
+        for gk, gv in global_attrs.items():
+            setattr(nc, gk, gv)
+
         for name, length in zip(dims, arr.shape):
             nc.createDimension(name, int(length))
             if name in omit_dim_vars:
                 continue
-            dvar = nc.createVariable(name, 'i', ())
-            dvar.data[()] = 0
+            if name in dim_offsets:
+                dvar = nc.createVariable(name, 'd', (name,))
+                dvar[:] = np.asarray(dim_offsets[name], dtype='>f8')
+            else:
+                dvar = nc.createVariable(name, 'i', ())
+                dvar.data[()] = 0
             attrs = dict(spacing=b'regular__', step=np.float64(1.0), start=np.float64(0.0))
             attrs.update(dim_attrs.get(name, {}))
             for k, v in attrs.items():
                 if v is not _OMIT:
                     setattr(dvar, k, v)
+            if name in dim_widths:
+                wvar = nc.createVariable(f'{name}-width', 'd', (name,))
+                wvar.vartype = b'dim-width____'
+                wvar[:] = np.asarray(dim_widths[name], dtype='>f8')
+
+        for vname, vattrs in info_vars.items():
+            ivar = nc.createVariable(vname, 'i', ())
+            ivar.data[()] = 0
+            for k, v in vattrs.items():
+                setattr(ivar, k, v)
 
         img_var = nc.createVariable('image', nc_typecode, dims)
         if signtype not in (_OMIT, None):
@@ -1095,7 +1132,7 @@ def test_minc1_helper_edge_cases():
     assert minc1._decode_attr(42) == '42'
 
     with pytest.raises(MincError, match='Expected scalar numeric attribute'):
-        minc1._as_scalar_float([1.0, 2.0])
+        _mincbase._as_scalar_float([1.0, 2.0])
 
     class _BadTypeVar:
         def typecode(self):
@@ -1144,7 +1181,7 @@ def test_minc1_file_lifecycle_and_validation_errors(tmp_path):
     p = _make_minc1(tmp_path / 'lifecycle.mnc', arr, image_min=1.5, image_max=3.5)
     with netcdf_file(str(p), 'r', mmap=False) as nc:
         with Minc1File(nc, _owns_file=False) as mf:
-            assert mf._get_scalar(mf._image_min) == 1.5
+            assert mf._get_scalar(nc.variables['image-min']) == 1.5
             # _slice_scale_array scalar / 1-element / error branches
             assert mf._slice_scale_array(np.array(2.5), (), (), arr.shape) == 2.5
             assert mf._slice_scale_array(np.array([3.5]), (), (), arr.shape) == 3.5
@@ -1268,3 +1305,608 @@ def test_minc1_header_and_image_edge_cases(tmp_path, monkeypatch):
     out_path = tmp_path / 'out.mnc'
     wimg.to_filename(out_path, dtype=np.float32)
     assert called == [(_stringify_path(out_path), {'dtype': np.float32})]
+
+
+# ---------------------------------------------------------------------------
+# PR 2 tests: Rich MincHeader metadata, proxy parity, out_of_range, typing
+# ---------------------------------------------------------------------------
+
+
+def _expected_dtype_aliases(base_types):
+    """Return full alias set matching ``supported_np_types`` on this platform."""
+    base_dtypes = {np.dtype(t) for t in base_types}
+    return {t for t in sctypes_aliases if np.dtype(t) in base_dtypes}
+
+
+def test_minc1_header_rich_metadata(tmp_path):
+    """META-06, GEO-06, GEO-10, GEO-11: full MINC1 header metadata extraction."""
+    arr = np.arange(3 * 2 * 4 * 5, dtype=np.uint8).reshape(3, 2, 4, 5)
+    offsets = np.array([0.0, 1.5, 4.0], dtype=np.float64)
+    widths = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+    path = _make_minc1(
+        tmp_path / 'rich_meta_minc1.mnc',
+        arr,
+        dims=('time', 'zspace', 'yspace', 'xspace'),
+        dim_attrs={
+            'time': {
+                'spacing': b'irregular',
+                'step': np.float64(1.5),
+                'start': np.float64(0.0),
+                'units': b's',
+                'alignment': b'start_',
+                'comments': b'dynamic frames',
+            },
+            'zspace': {
+                'step': np.float64(3.0),
+                'start': np.float64(-6.0),
+                'units': b'mm',
+                'spacetype': b'talairach_',
+                'alignment': b'centre',
+                'direction_cosines': np.array([0.0, 0.0, 1.0], dtype='>f8'),
+            },
+            'yspace': {
+                'step': np.float64(2.0),
+                'start': np.float64(-4.0),
+                'units': b'mm',
+                'spacetype': b'talairach_',
+                'alignment': b'centre',
+                'direction_cosines': np.array([0.0, 1.0, 0.0], dtype='>f8'),
+            },
+            'xspace': {
+                'step': np.float64(1.0),
+                'start': np.float64(-2.0),
+                'units': b'mm',
+                'spacetype': b'talairach_',
+                'alignment': b'centre',
+                'direction_cosines': np.array([1.0, 0.0, 0.0], dtype='>f8'),
+            },
+        },
+        dim_offsets={'time': offsets},
+        dim_widths={'time': widths},
+        global_attrs={
+            'history': b'2026-01-01: created by test\n2026-01-02: filtered\n',
+            'ident': b'test-ident-001',
+            'minc_version': b'1.5.1',
+            'title': b'Synthetic MINC1',
+            'custom_global': np.int32(42),
+        },
+        info_vars={
+            'rootvariable': {'vartype': b'group________', 'children': b'image'},
+            'patient': {'full_name': b'Jane Doe', 'sex': b'female', 'age': np.float64(32.5)},
+            'study': {'modality': b'MRI__', 'institution': b'MNI'},
+            'acquisition': {'repetition_time': np.float64(2.0), 'echo_time': np.float64(0.03)},
+            'processing': {'tool': b'nibabel-test', 'iterations': np.int32(5)},
+            'aux_dim': {'vartype': b'dimension____', 'units': b'mm'},
+            'aux_width': {'vartype': b'dim-width____', 'units': b'mm'},
+        },
+    )
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter('always')
+        img = Minc1Image.from_filename(path)
+    assert len(rec) == 0
+
+    hdr = img.header
+    assert isinstance(hdr, Minc1Header)
+    assert hdr.dim_names == ('time', 'zspace', 'yspace', 'xspace')
+    assert hdr.history == '2026-01-01: created by test\n2026-01-02: filtered\n'
+    assert hdr.ident == 'test-ident-001'
+    assert hdr.minc_version == '1.5.1'
+    assert hdr.volume_class == 'real___'
+    assert hdr.labels is None
+    assert hdr.get_dim_units() == ('s', 'mm', 'mm', 'mm')
+    assert hdr.get_spacetype() == 'talairach_'
+
+    assert hdr.global_attrs['title'] == 'Synthetic MINC1'
+    assert hdr.global_attrs['custom_global'] == 42
+
+    # Dimensions dict normalized cleanly
+    t_dim = hdr.dimensions['time']
+    assert t_dim['length'] == 3
+    assert t_dim['spacing'] == 'irregular'
+    assert t_dim['units'] == 's'
+    assert t_dim['alignment'] == 'start_'
+    assert t_dim['comments'] == 'dynamic frames'
+    assert_array_equal(t_dim['offsets'], offsets)
+    assert t_dim['offsets'].dtype == np.dtype(np.float64)
+    assert_array_equal(t_dim['widths'], widths)
+    assert t_dim['widths'].dtype == np.dtype(np.float64)
+
+    z_dim = hdr.dimensions['zspace']
+    assert z_dim['length'] == 2
+    assert z_dim['step'] == 3.0
+    assert z_dim['start'] == -6.0
+    assert z_dim['spacetype'] == 'talairach_'
+    assert z_dim['alignment'] == 'centre'
+    assert_array_equal(z_dim['direction_cosines'], np.array([0.0, 0.0, 1.0]))
+    assert z_dim['direction_cosines'].dtype.isnative
+
+    # Info groups include patient/study/acquisition/processing and exclude reserved/dim vars
+    assert set(hdr.info.keys()) == {'patient', 'study', 'acquisition', 'processing'}
+    assert hdr.info['patient'] == {'full_name': 'Jane Doe', 'sex': 'female', 'age': 32.5}
+    assert hdr.info['study'] == {'modality': 'MRI__', 'institution': 'MNI'}
+    assert hdr.info['acquisition'] == {'repetition_time': 2.0, 'echo_time': 0.03}
+    assert hdr.info['processing'] == {'tool': 'nibabel-test', 'iterations': 5}
+
+    # Bundled real MINC1 fixtures expose expected metadata
+    tiny = Minc1Image.from_filename(pjoin(data_path, 'tiny.mnc'))
+    assert tiny.header.dim_names == ('zspace', 'yspace', 'xspace')
+    assert tiny.header.get_dim_units() == ('mm', 'mm', 'mm')
+    assert tiny.header.get_spacetype() == 'native____'
+    assert 'study' in tiny.header.info
+    assert tiny.header.history
+    assert tiny.header.ident
+
+    m4d = Minc1Image.from_filename(pjoin(data_path, 'minc1_4d.mnc'))
+    assert m4d.header.dim_names == ('time', 'zspace', 'yspace', 'xspace')
+    assert m4d.header.get_dim_units() == (None, 'mm', 'mm', 'mm')
+    assert m4d.header.minc_version == '2.1.20'
+    assert 'study' in m4d.header.info
+
+
+def test_minc1_header_spacetype_fallback_and_alignment_warning(tmp_path):
+    """GEO-11: spacetype fallback rules & warning on non-centre spatial alignment."""
+    arr = np.zeros((2, 2, 2), dtype=np.uint8)
+
+    # Conflicting spatial spacetypes fall back to 'native____'
+    p_conflict = _make_minc1(
+        tmp_path / 'conflict_space.mnc',
+        arr,
+        dim_attrs={
+            'zspace': {'spacetype': b'talairach_'},
+            'yspace': {'spacetype': b'native____'},
+            'xspace': {'spacetype': b'talairach_'},
+        },
+    )
+    img_c = Minc1Image.from_filename(p_conflict)
+    assert img_c.header.get_spacetype() == 'native____'
+    assert img_c.header.get_dim_units() == (None, None, None)
+
+    # Non-centre spatial alignment emits UserWarning
+    for align in (b'start_', b'end___'):
+        p_align = _make_minc1(
+            tmp_path / f'align_{align.decode()}.mnc',
+            arr,
+            dim_attrs={'xspace': {'alignment': align}},
+        )
+        with pytest.warns(UserWarning, match='non-centre alignment'):
+            img_a = Minc1Image.from_filename(p_align)
+        assert img_a.header.dimensions['xspace']['alignment'] == align.decode()
+
+
+def test_minc1_header_from_fileobj(tmp_path):
+    """META-05: Minc1Header.from_fileobj reads full header without closing caller stream."""
+    arr = np.arange(24, dtype=np.uint8).reshape(2, 3, 4)
+    path = _make_minc1(
+        tmp_path / 'hdr_from_fobj.mnc',
+        arr,
+        dim_attrs={'zspace': {'units': b'mm', 'spacetype': b'talairach_'}},
+        global_attrs={'history': b'created', 'ident': b'id-1'},
+        info_vars={'patient': {'full_name': b'Alice'}},
+    )
+    img = Minc1Image.from_filename(path)
+    raw = Path(path).read_bytes()
+
+    bio = BytesIO(raw)
+    hdr_bio = Minc1Header.from_fileobj(bio)
+    gc.collect()
+    assert not bio.closed
+    assert hdr_bio == img.header
+
+    with open(path, 'rb') as fobj:
+        hdr_file = Minc1Header.from_fileobj(fobj)
+        assert not fobj.closed
+    assert hdr_file == img.header
+
+    # Non-zero stream offset
+    bio_pos = BytesIO(b'PREFIX00' + raw)
+    bio_pos.seek(8)
+    hdr_pos = Minc1Header.from_fileobj(bio_pos)
+    assert not bio_pos.closed
+    assert hdr_pos == img.header
+
+
+def test_minc1_header_str_repr_eq_copy(tmp_path):
+    """META-05: __str__, __repr__, strict __eq__, and deep copy() isolation."""
+    long_hist = ('step ' * 30).encode('ascii')
+    arr4 = np.arange(2 * 2 * 3 * 2, dtype=np.uint8).reshape(2, 2, 3, 2)
+    path = _make_minc1(
+        tmp_path / 'str_eq_copy_4d.mnc',
+        arr4,
+        dims=('time', 'zspace', 'yspace', 'xspace'),
+        dim_attrs={
+            'time': {'spacing': b'irregular', 'units': b's'},
+            'zspace': {
+                'units': b'mm',
+                'spacetype': b'talairach_',
+                'direction_cosines': np.array([0.0, 0.0, 1.0], dtype='>f8'),
+            },
+            'yspace': {'units': b'mm', 'spacetype': b'talairach_'},
+            'xspace': {'units': b'mm', 'spacetype': b'talairach_'},
+        },
+        dim_offsets={'time': np.array([0.0, 2.0])},
+        global_attrs={'history': long_hist, 'minc_version': b'1.5.1'},
+        info_vars={'patient': {'full_name': b'Bob', 'weights': np.array([1.0, 2.0])}},
+    )
+    img = Minc1Image.from_filename(path)
+    hdr = img.header
+
+    s = str(hdr)
+    assert 'MINC1 (1.5.1)' in s
+    assert 'data_shape' in s
+    assert "('time', 'zspace', 'yspace', 'xspace')" in s
+    assert 'talairach_' in s
+    assert "['patient']" in s
+    assert '...' in s  # truncated long history
+
+    r = repr(hdr)
+    assert r.startswith('Minc1Header(')
+    assert 'data_dtype=' in r
+    assert 'dim_names=' in r
+
+    # Class & value equality
+    assert Minc1Header() == Minc1Header()
+    assert Minc1Header() != MincHeader()
+    assert Minc1Header() != SpatialHeader()
+    assert Minc1Header() != object()
+
+    cpy = hdr.copy()
+    assert cpy == hdr
+    assert cpy is not hdr
+
+    # Deep copy isolation & __eq__ sensitivity to each field
+    cpy_dim = hdr.copy()
+    cpy_dim.dimensions['zspace']['direction_cosines'][0] = 99.0
+    assert hdr.dimensions['zspace']['direction_cosines'][0] == 0.0
+    assert cpy_dim != hdr
+
+    cpy_off = hdr.copy()
+    cpy_off.dimensions['time']['offsets'][0] = -5.0
+    assert hdr.dimensions['time']['offsets'][0] == 0.0
+    assert cpy_off != hdr
+
+    cpy_glob = hdr.copy()
+    cpy_glob.global_attrs['history'] = 'changed'
+    assert hdr.global_attrs['history'] != 'changed'
+    assert cpy_glob != hdr
+
+    cpy_info = hdr.copy()
+    cpy_info.info['patient']['full_name'] = 'Mallory'
+    assert hdr.info['patient']['full_name'] == 'Bob'
+    assert cpy_info != hdr
+
+    cpy_info_arr = hdr.copy()
+    cpy_info_arr.info['patient']['weights'][0] = 999.0
+    assert hdr.info['patient']['weights'][0] == 1.0
+    assert cpy_info_arr != hdr
+
+    cpy_aff = hdr.copy()
+    cpy_aff._affine[0, 3] += 10.0
+    assert cpy_aff != hdr
+
+    # NaN values in metadata compare equal
+    h_nan1 = Minc1Header(
+        global_attrs={'nan_scalar': float('nan'), 'nan_arr': np.array([1.0, np.nan])}
+    )
+    h_nan2 = h_nan1.copy()
+    assert h_nan1 == h_nan2
+
+    # copy() preserves explicit spatial_axes when dim_names is None (incl. zero non-spatial zoom)
+    for zooms in ((0.0, 2.0, 2.0, 2.0), (1.0, 2.0, 2.0, 2.0)):
+        h_sa = Minc1Header(
+            np.float32,
+            shape=(3, 4, 5, 6),
+            zooms=zooms,
+            spatial_axes=(1, 2, 3),
+        )
+        h_sa_copy = h_sa.copy()
+        assert h_sa_copy == h_sa
+        assert h_sa_copy._spatial_axes == (1, 2, 3)
+        assert h_sa_copy.get_zooms() == zooms
+
+
+def test_minc1_header_set_data_dtype_and_supported_types():
+    """META-04: Minc1Header validates data dtypes & reports exact supported_np_types."""
+    expected_base = (
+        np.uint8,
+        np.int8,
+        np.uint16,
+        np.int16,
+        np.uint32,
+        np.int32,
+        np.float32,
+        np.float64,
+    )
+    hdr = Minc1Header()
+    assert supported_np_types(hdr) == _expected_dtype_aliases(expected_base)
+
+    for dt in expected_base + ('>i2', '<u2', '>f4', '<f8'):
+        hdr.set_data_dtype(dt)
+        assert hdr.get_data_dtype() == np.dtype(dt)
+
+    for bad_dt in (
+        np.bool_,
+        np.str_,
+        np.object_,
+        np.float16,
+        np.int64,
+        np.uint64,
+        np.void,
+        np.complex64,
+        np.complex128,
+        np.dtype([('a', 'f4'), ('b', 'f4')]),
+        'not_a_dtype',
+    ):
+        with pytest.raises(HeaderDataError):
+            hdr.set_data_dtype(bad_dt)
+
+
+def test_minc1_proxy_parity_dtype_unscaled_copy_reshape(tmp_path):
+    """DS-18: MincImageArrayProxy.dtype, get_unscaled(), copy(), reshape(), reshape_dataobj."""
+    raw = np.arange(2 * 3 * 4, dtype=np.int16).reshape(2, 3, 4) * 100
+    path = _make_minc1(
+        tmp_path / 'proxy_parity.mnc',
+        raw,
+        valid_range=np.array([0.0, 2300.0], dtype='>f8'),
+        image_min=10.0,
+        image_max=240.0,
+    )
+    img = Minc1Image.from_filename(path)
+    prox = img.dataobj
+    assert isinstance(prox, MincImageArrayProxy)
+
+    # Read-only storage dtype
+    assert prox.dtype == np.dtype('>i2')
+    with pytest.raises(AttributeError):
+        prox.dtype = np.dtype('f4')
+
+    # get_unscaled() returns exact raw values as isolated copy
+    unscaled = prox.get_unscaled()
+    assert unscaled.dtype == prox.dtype
+    assert_array_equal(unscaled, raw)
+    unscaled[:] = -999
+    assert_array_equal(prox.get_unscaled(), raw)
+
+    # copy() returns independent proxy with same parameters & values
+    prox_copy = prox.copy()
+    assert prox_copy is not prox
+    assert prox_copy.shape == prox.shape
+    assert prox_copy.dtype == prox.dtype
+    assert prox_copy.out_of_range == prox.out_of_range
+    assert_array_equal(np.asarray(prox_copy), np.asarray(prox))
+
+    # reshape() and reshape_dataobj()
+    full_scaled = np.asarray(prox)
+    r1 = prox.reshape((6, 4))
+    assert r1.is_proxy
+    assert r1.shape == (6, 4)
+    assert r1.ndim == 2
+    assert r1.dtype == prox.dtype
+    assert_array_equal(np.asarray(r1), full_scaled.reshape(6, 4))
+    assert_array_equal(r1.get_unscaled(), raw.reshape(6, 4))
+    assert_array_equal(r1[2, 1:3], full_scaled.reshape(6, 4)[2, 1:3])
+    assert_array_equal(r1[3, 2], full_scaled.reshape(6, 4)[3, 2])
+    assert_array_equal(np.asarray(r1.copy()), full_scaled.reshape(6, 4))
+
+    r_infer = reshape_dataobj(prox, (2, -1))
+    assert isinstance(r_infer, MincImageArrayProxy)
+    assert r_infer.shape == (2, 12)
+    assert_array_equal(np.asarray(r_infer), full_scaled.reshape(2, 12))
+
+    # Reshaped proxy rejects fancy/bool indexing
+    with pytest.raises(ValueError, match='fancy'):
+        _ = r1[True]
+    with pytest.raises(ValueError, match='fancy'):
+        _ = r1[[0, 2]]
+
+    # Invalid reshapes
+    for bad_shape in ((5, 5), (-1, -1), (2, -2), (7, -1)):
+        with pytest.raises(ValueError):
+            prox.reshape(bad_shape)
+
+
+def test_minc1_out_of_range_modes(tmp_path):
+    """DS-09: out_of_range='clip' | 'extrapolate' | 'nan' & invalid mode validation."""
+    raw = np.array([[[0, 10, 50, 100, 200]]], dtype=np.uint8)
+    path = _make_minc1(
+        tmp_path / 'oor_minc1.mnc',
+        raw,
+        valid_range=np.array([10.0, 100.0], dtype='>f8'),
+        image_min=0.0,
+        image_max=90.0,
+    )
+
+    exp_clip = np.array([[[0.0, 0.0, 40.0, 90.0, 90.0]]])
+    exp_extrap = np.array([[[-10.0, 0.0, 40.0, 90.0, 190.0]]])
+    exp_nan = np.array([[[np.nan, 0.0, 40.0, 90.0, np.nan]]])
+
+    # Default ('clip')
+    img_clip = load(path)
+    assert img_clip.dataobj.out_of_range == 'clip'
+    with pytest.raises(AttributeError):
+        img_clip.dataobj.out_of_range = 'nan'
+    assert_allclose(img_clip.get_fdata(), exp_clip)
+    assert_allclose(img_clip.dataobj[0, 0, :], exp_clip[0, 0, :])
+    assert_allclose(img_clip.dataobj[0, 0, 0], 0.0)
+    assert_allclose(img_clip.dataobj[0, 0, 4], 90.0)
+
+    # 'extrapolate' via nib.load and from_filename
+    for img_ext in (
+        load(path, out_of_range='extrapolate'),
+        Minc1Image.from_filename(path, out_of_range='extrapolate'),
+    ):
+        assert img_ext.dataobj.out_of_range == 'extrapolate'
+        assert_allclose(img_ext.get_fdata(), exp_extrap)
+        assert_allclose(img_ext.dataobj[0, 0, :], exp_extrap[0, 0, :])
+        assert_allclose(img_ext.dataobj[0, 0, 0], -10.0)
+        assert_allclose(img_ext.dataobj[0, 0, 4], 190.0)
+
+    # 'nan' via from_file_map
+    fmap = Minc1Image.filespec_to_file_map(path)
+    img_nan = Minc1Image.from_file_map(fmap, out_of_range='nan')
+    assert img_nan.dataobj.out_of_range == 'nan'
+    arr_nan = img_nan.get_fdata()
+    assert np.isnan(arr_nan[0, 0, 0])
+    assert np.isnan(arr_nan[0, 0, 4])
+    assert_allclose(arr_nan[0, 0, 1:4], exp_nan[0, 0, 1:4])
+    assert np.isnan(img_nan.dataobj[0, 0, 0])
+    assert np.isnan(img_nan.dataobj[0, 0, 4])
+    assert_allclose(img_nan.dataobj[0, 0, 2], 40.0)
+
+    # Degenerate valid_range [50, 50] with out_of_range='nan'
+    p_deg = _make_minc1(
+        tmp_path / 'oor_deg.mnc',
+        raw,
+        valid_range=np.array([50.0, 50.0], dtype='>f8'),
+        image_min=7.5,
+        image_max=7.5,
+    )
+    img_deg_nan = Minc1Image.from_filename(p_deg, out_of_range='nan')
+    deg_data = img_deg_nan.get_fdata()
+    assert deg_data[0, 0, 2] == 7.5
+    assert np.isnan(deg_data[0, 0, [0, 1, 3, 4]]).all()
+
+    # Invalid out_of_range raises ValueError across all entry points
+    for bad_mode in ('invalid', 'mask', ''):
+        with pytest.raises(ValueError, match='out_of_range'):
+            Minc1Image.from_filename(path, out_of_range=bad_mode)
+        with pytest.raises(ValueError, match='out_of_range'):
+            Minc1Image.from_file_map(fmap, out_of_range=bad_mode)
+        with pytest.raises(ValueError, match='out_of_range'):
+            MincImageArrayProxy(img_clip.dataobj.minc_file, out_of_range=bad_mode)
+        with pytest.raises(ValueError, match='out_of_range'):
+            img_clip.dataobj.minc_file.get_scaled_data(out_of_range=bad_mode)
+
+
+def test_minc1_proxy_asarray_float32(tmp_path):
+    """DS-17: np.asarray(img.dataobj, dtype=np.float32) matches scaled values accurately."""
+    for fname in ('tiny.mnc', 'minc1_1_scale.mnc', 'minc1_4d.mnc'):
+        img = Minc1Image.from_filename(pjoin(data_path, fname))
+        f64 = np.asarray(img.dataobj, dtype=np.float64)
+        f32 = np.asarray(img.dataobj, dtype=np.float32)
+        assert f32.dtype == np.float32
+        assert_allclose(f32, f64.astype(np.float32), rtol=1e-6, atol=1e-6)
+        gf32 = img.get_fdata(dtype=np.float32)
+        assert gf32.dtype == np.float32
+        assert_allclose(gf32, f64.astype(np.float32), rtol=1e-6, atol=1e-6)
+
+    # Large-offset int32 valid_range falls back from float32 work dtype to avoid
+    # catastrophic cancellation (e.g. [2e9, 2.005e9] -> [0, 100])
+    arr32 = np.array(
+        [[[2_000_000_000, 2_000_000_100], [2_002_500_000, 2_005_000_000]]],
+        dtype=np.int32,
+    )
+    p32 = _make_minc1(
+        tmp_path / 'i32_large_offset_vr.mnc',
+        arr32,
+        valid_range=np.array([2_000_000_000.0, 2_005_000_000.0], dtype='>f8'),
+        image_min=0.0,
+        image_max=100.0,
+    )
+    img32 = Minc1Image.from_filename(p32)
+    f32 = np.asarray(img32.dataobj, dtype=np.float32)
+    assert f32.dtype == np.float32
+    assert_allclose(
+        f32,
+        np.array([[[0.0, 0.002], [50.0, 100.0]]], dtype=np.float32),
+        rtol=1e-6,
+        atol=1e-7,
+    )
+
+
+def test_minc1_isinstance_no_warning_and_lazy_minc2():
+    """META-08: isinstance(minc1_img, Minc1Image) emits zero warnings & keeps minc2/h5py lazy."""
+    img = Minc1Image.from_filename(pjoin(data_path, 'tiny.mnc'))
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter('always')
+        assert isinstance(img, Minc1Image)
+        assert issubclass(Minc1Image, Minc1Image)
+    assert len(rec) == 0
+    assert Minc1Image.header_class is Minc1Header
+
+    res = subprocess.run(
+        [
+            sys.executable,
+            '-c',
+            (
+                'import sys, warnings, numpy as np\n'
+                'import nibabel\n'
+                "sys.modules.pop('nibabel.minc2', None)\n"
+                'from nibabel.minc1 import Minc1Image\n'
+                'img = Minc1Image(np.zeros((2, 2, 2), dtype=np.uint8), np.eye(4))\n'
+                'with warnings.catch_warnings(record=True) as rec:\n'
+                "    warnings.simplefilter('always')\n"
+                '    assert isinstance(img, Minc1Image)\n'
+                '    assert issubclass(Minc1Image, Minc1Image)\n'
+                'assert len(rec) == 0, rec\n'
+                "assert 'nibabel.minc2' not in sys.modules\n"
+                "assert 'h5py' not in sys.modules\n"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+
+
+def test_mincbase_helpers_and_minc1_unscaled_edges(tmp_path, monkeypatch):
+    """Cover _mincbase helper edge cases, Minc1File.get_unscaled_data, and metaclass checks."""
+    # _normalize_attr_value branches
+    assert _mincbase._normalize_attr_value(True) is True
+    assert _mincbase._normalize_attr_value(np.bool_(False)) is False
+    assert _mincbase._normalize_attr_value(1 + 2j) == (1 + 2j)
+    assert _mincbase._normalize_attr_value(np.array(b'solo\x00x')) == 'solo'
+    assert _mincbase._normalize_attr_value(np.array([b'a', b'b'], dtype='S1')) == 'ab'
+    assert _mincbase._normalize_attr_value(np.array(['foo', 'bar'])) == ['foo', 'bar']
+    assert _mincbase._normalize_attr_value(np.array(7, dtype=np.int32)) == 7
+    assert _mincbase._normalize_attr_value(None) is None
+
+    # _normalize_dim_attrs scalar int dim attr and _get_dim_attr non-mapping object
+    norm = _mincbase._normalize_dim_attrs({'length': np.array([12], dtype=np.int32)}, length=12)
+    assert norm['length'] == 12
+
+    class _AttrObj:
+        spacing = b'regular__'
+
+    assert _mincbase._get_dim_attr(_AttrObj(), 'spacing') == b'regular__'
+
+    # _positive_h5_slicer error and empty-dimension branches
+    with pytest.raises(IndexError, match='out of bounds'):
+        _mincbase._positive_h5_slicer((-10, slice(None)), (3, 4))
+    with pytest.raises(ValueError, match='slice step cannot be zero'):
+        _mincbase._positive_h5_slicer((slice(0, 2, 0), slice(None)), (3, 4))
+    _, _, empty_shape = _mincbase._positive_h5_slicer((slice(None), slice(None)), (0, 4))
+    assert empty_shape == (0, 4)
+
+    # _meta_values_equal and _deep_copy_meta branches
+    assert not _mincbase._meta_values_equal(np.array([1, 2]), [1, 2])
+    assert not _mincbase._meta_values_equal(np.array([1, 2]), np.array([1, 2, 3]))
+    assert _mincbase._meta_values_equal(np.array([1, 2]), np.array([1, 2]))
+    assert not _mincbase._meta_values_equal({'a': 1}, [('a', 1)])
+    assert not _mincbase._meta_values_equal({'a': 1}, {'b': 1})
+    assert not _mincbase._meta_values_equal([1, 2], (1, 2))
+    assert not _mincbase._meta_values_equal([1, 2], [1, 2, 3])
+    assert not _mincbase._meta_values_equal(float('nan'), 1.0)
+    assert not _mincbase._meta_values_equal(True, 1)
+    copied = _mincbase._deep_copy_meta({'list': [1, (2, np.array([3]))]})
+    assert _mincbase._meta_values_equal(copied, {'list': [1, (2, np.array([3]))]})
+
+    # Minc1File.get_unscaled_data scalar and fancy-bool checks + reshaped proxy fancy-bool
+    arr = np.arange(24, dtype=np.uint8).reshape(2, 3, 4)
+    p = _make_minc1(tmp_path / 'unscaled.mnc', arr, image_min=0.0, image_max=255.0)
+    img = Minc1Image.from_filename(p, mmap=False)
+    try:
+        assert int(img.dataobj.minc_file.get_unscaled_data((1, 2, 3))) == int(arr[1, 2, 3])
+        with pytest.raises(ValueError, match='fancy indexing'):
+            img.dataobj.minc_file.get_unscaled_data((True, slice(None), slice(None)))
+        reshaped = reshape_dataobj(img.dataobj, (6, 4))
+        with pytest.raises(ValueError, match='fancy indexing'):
+            _ = reshaped[True, :]
+    finally:
+        img.dataobj.minc_file.close()
+
+    # _Minc1ImageMeta negative checks and no-minc2-loaded branch
+    assert not isinstance(object(), Minc1Image)
+    assert not issubclass(int, Minc1Image)
+    monkeypatch.delitem(sys.modules, 'nibabel.minc2', raising=False)
+    assert minc1._is_minc2_image_subclass(int) is False
