@@ -502,7 +502,7 @@ def get_obj_dtype(obj):
     """Get the effective dtype of an array-like object"""
     if is_proxy(obj):
         # Read and potentially apply scaling to one value
-        idx = (0,) * len(obj.shape)
+        idx = (slice(0, 1),) * len(obj.shape)
         return obj[idx].dtype
     elif hasattr(obj, 'dtype'):
         # Trust the dtype (probably an ndarray)

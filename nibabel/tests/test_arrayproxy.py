@@ -317,6 +317,19 @@ def test_get_obj_dtype():
     assert get_obj_dtype(ArrGiver()) == np.dtype('int16')
 
 
+@pytest.mark.parametrize('shape', [(0,), (0, 3), (2, 0, 4)])
+def test_get_obj_dtype_empty(shape):
+    # Zero-length proxies have no first element, but still have a dtype
+    bio = BytesIO()
+    hdr = Nifti1Header()
+    write_raw_data(np.zeros(shape, dtype=np.int16), hdr, bio)
+    prox = ArrayProxy(bio, hdr)
+    assert get_obj_dtype(prox) == np.dtype('int16')
+    hdr.set_slope_inter(2, 10)
+    prox = ArrayProxy(bio, hdr)
+    assert get_obj_dtype(prox) == np.dtype('float64')
+
+
 def test_get_unscaled():
     # Test fetch of raw array
     class FunkyHeader2(FunkyHeader):
