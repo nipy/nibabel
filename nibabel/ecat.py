@@ -843,7 +843,18 @@ class EcatImage(SpatialImage):
         """
         return self._subheader.data_from_fileobj(frame, orientation)
 
-    def get_data_dtype(self, frame):
+    def get_data_dtype(self, frame=None):
+        """
+        Get data type for a time frame
+
+        :param frame: Time frame index; None (default) warns and uses frame 0
+        :rtype: numpy dtype of the frame data
+        """
+        if frame is None:
+            warnings.warn(
+                'Frame unspecified; returning the data type of frame 0', UserWarning, stacklevel=2
+            )
+            frame = 0
         subhdr = self._subheader
         dt = subhdr._get_data_dtype(frame)
         return dt
@@ -1015,9 +1026,5 @@ class EcatImage(SpatialImage):
     def from_image(klass, img):
         raise NotImplementedError('Ecat images can only be generated from file objects')
 
-    @classmethod
-    def load(klass, filespec):
-        return klass.from_filename(filespec)
 
-
-load = EcatImage.load
+load = EcatImage.from_filename

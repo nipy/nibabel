@@ -216,6 +216,12 @@ class TestEcatImage(TestCase):
         frame = self.img.get_frame(0)
         assert_array_equal(frame, dat[:, :, :, 0])
 
+    def test_data_dtype(self):
+        assert self.img.get_data_dtype(0) == np.int16
+        # Frames may differ, so the SpatialImage interface returns the first
+        with pytest.warns(UserWarning, match='frame 0'):
+            assert self.img.get_data_dtype() == np.int16
+
     def test_array_proxy(self):
         # Get the cached data copy
         dat = self.img.get_fdata()

@@ -563,6 +563,14 @@ def test_data_array_round_trip():
     assert_array_equal(vertices, verts)
 
 
+def test_to_bytes_xml_options():
+    # Options to to_bytes pass through to to_xml
+    img = GiftiImage(darrays=[GiftiDataArray(np.zeros(3, np.float32))])
+    xml = img.to_bytes(short_empty_elements=False)
+    assert b'<MetaData></MetaData>' in xml
+    assert xml == img.to_xml(short_empty_elements=False)
+
+
 def test_darray_dtype_coercion_failures():
     dtypes = (np.uint8, np.int32, np.int64, np.float32, np.float64)
     encodings = ('ASCII', 'B64BIN', 'B64GZ')
