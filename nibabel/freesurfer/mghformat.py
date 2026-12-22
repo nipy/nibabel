@@ -574,6 +574,10 @@ class MGHImage(SpatialImage, SerializableImage):
            header
         """
         shape = header.get_data_shape()
+        # The header drops a trailing frame axis of length 1, so a single
+        # frame may also be given as 4D data
+        if len(shape) == 3 and data.shape == shape + (1,):
+            data = data.reshape(shape)
         if data.shape != shape:
             raise HeaderDataError(
                 'Data should be shape ({})'.format(', '.join(str(s) for s in shape))
