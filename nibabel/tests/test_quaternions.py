@@ -215,6 +215,15 @@ def test_angle_axis2quat():
     assert_array_almost_equal(q, [0, 1, 0, 0])
 
 
+@pytest.mark.parametrize(('dtype', 'angle'), [('f4', 1e-4), ('f8', 1e-8)])
+def test_quat2angle_axis_small_rotation(dtype, angle):
+    # The scalar part rounds to 1, but the vector part still encodes the rotation.
+    q = nq.angle_axis2quat(angle, [0, 1, 0]).astype(dtype)
+    theta, axis = nq.quat2angle_axis(q)
+    assert theta == pytest.approx(angle)
+    assert_array_almost_equal(axis, [0, 1, 0])
+
+
 def test_angle_axis():
     for M, q in eg_pairs:
         theta, vec = nq.quat2angle_axis(q)
