@@ -19,6 +19,7 @@ from numpy.testing import assert_almost_equal, assert_array_almost_equal, assert
 from ... import imageglobals
 from ...fileholders import FileHolder
 from ...openers import ImageOpener
+from ...orientations import aff2axcodes
 from ...spatialimages import HeaderDataError
 from ...testing import data_path
 from ...tests import test_spatialimages as tsi
@@ -307,12 +308,17 @@ def test_mgh_load_fileobj():
     assert_array_equal(img.get_fdata(), img2.get_fdata())
 
 
-def test_mgh_affine_default():
+@pytest.mark.parametrize('flag', [0, -1])
+def test_mgh_affine_default(flag):
     hdr = MGHHeader()
-    hdr['goodRASFlag'] = 0
+    hdr['goodRASFlag'] = flag
+    hdr['delta'] = [0.5, 0.5, 2]
     hdr2 = MGHHeader(hdr.binaryblock)
     assert hdr2['goodRASFlag'] == 1
-    assert_array_equal(hdr['Mdc'], hdr2['Mdc'])
+    # FreeSurfer uses the coronal orientation (x_r = -1, y_s = -1, z_a = 1)
+    assert_array_equal(hdr2['Mdc'], [[-1, 0, 0], [0, 0, -1], [0, 1, 0]])
+    assert aff2axcodes(hdr2.get_affine()) == ('L', 'I', 'A')
+    assert_array_equal(hdr2['delta'], 1)
     assert_array_equal(hdr['Pxyz_c'], hdr2['Pxyz_c'])
 
 
