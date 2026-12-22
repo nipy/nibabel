@@ -33,8 +33,8 @@ def _get_parser():
     p.add_argument(
         '--voxel-size',
         nargs=3,
-        default=(1, 1, 1),
-        type=int,
+        default=(1.0, 1.0, 1.0),
+        type=float,
         help='Voxel size in millimeters of the conformed output.',
     )
     p.add_argument('--orientation', default='RAS', help='Orientation of the conformed output.')
