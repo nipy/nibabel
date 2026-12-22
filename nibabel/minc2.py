@@ -23,7 +23,7 @@ import sys
 import tempfile
 import typing as ty
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from threading import RLock
 
 import numpy as np
@@ -35,6 +35,7 @@ from ._mincbase import (
     MincHeader,
     MincImageArrayProxy,
     OutOfRangeMode,
+    _as_scalar_float,
     _check_spatial_alignment,
     _decode_attr,
     _decompose_minc_affine,
@@ -432,6 +433,71 @@ def _extract_h5_group_info(group: ty.Any) -> dict[str, ty.Any]:
     return result
 
 
+def _validate_resolution(resolution: ty.Any) -> int:
+    """Validate that ``resolution`` is a non-negative ``int`` (not ``bool``)."""
+    if isinstance(resolution, bool) or not isinstance(resolution, int) or resolution < 0:
+        raise MincError(f'Resolution level must be a non-negative integer, got {resolution!r}')
+    return resolution
+
+
+def _normalize_available_resolutions(resolutions: Sequence[int]) -> tuple[int, ...]:
+    """Validate and sort a non-empty sequence of resolution levels."""
+    if isinstance(resolutions, (str, bytes)):
+        raise MincError(
+            f'available_resolutions must be a sequence of non-negative integers, '
+            f'got {resolutions!r}'
+        )
+    levels = tuple(sorted({_validate_resolution(r) for r in resolutions}))
+    if not levels:
+        raise MincError('available_resolutions must not be empty')
+    return levels
+
+
+def _discover_available_resolutions(img_root: ty.Any) -> tuple[int, ...]:
+    """Return sorted integer keys ``<k>`` under ``/minc-2.0/image`` with an ``image`` dataset.
+
+    Empty resolution groups (e.g. placeholders created by ``libminc``'s
+    ``minc_create_thumbnail`` before thumbnails are populated) are skipped.
+    """
+    levels: list[int] = []
+    for key in img_root:
+        if not isinstance(key, str) or not key.isascii() or not key.isdigit():
+            continue
+        if str(int(key)) != key:
+            continue
+        grp = img_root[key]
+        if not hasattr(grp, 'items') or 'image' not in grp:
+            continue
+        ds = grp['image']
+        if hasattr(ds, 'items') or not hasattr(ds, 'shape'):
+            continue
+        levels.append(int(key))
+    return tuple(sorted(levels))
+
+
+def _compute_thumbnail_scale_factor(
+    full_len: int | None,
+    thumb_len: int,
+    resolution: int,
+) -> float:
+    """Compute per-axis downsampling factor for a MINC2 pyramid level.
+
+    Matches ``libminc`` ``minc_update_thumbnail`` (``osize[i] = isize[i] // 2**r``)
+    by returning ``2**resolution`` whenever integer floor division matches
+    ``thumb_len`` (keeping exact voxel center spacing even on odd dimensions),
+    ``1.0`` for un-downsampled axes, and ``full_len / thumb_len`` for custom
+    non-power-of-two downsampling ratios.
+    """
+    pow2 = (1 << resolution) if resolution < 62 else None
+    if full_len is None:
+        return float(pow2) if pow2 is not None else 1.0
+    if thumb_len <= 0 or full_len <= 0 or thumb_len == full_len:
+        return 1.0
+    if pow2 is not None and full_len // pow2 == thumb_len:
+        return float(pow2)
+    return float(full_len) / float(thumb_len)
+
+
 class Hdf5Bunch:
     """Make object for accessing attributes of an HDF5 variable."""
 
@@ -458,12 +524,16 @@ class Minc2File(_MincBaseFile):
     ----------
     mincfile : h5py.File
         Opened HDF5 file object containing a ``/minc-2.0`` group.
+    resolution : int, optional
+        Multi-resolution pyramid level under ``/minc-2.0/image/<resolution>``.
+        Default ``0`` loads full resolution.
     """
 
     def __init__(
         self,
         mincfile: ty.Any,
         *,
+        resolution: int = 0,
         _filename: str | None = None,
         _owns_file: bool = False,
         _keep_file_open: bool = True,
@@ -480,6 +550,8 @@ class Minc2File(_MincBaseFile):
         self._is_compressed: bool = _is_compressed
         self._pos: int = _pos
         self._closed: bool = False
+        self._resolution: int = 0
+        self._available_resolutions: tuple[int, ...] = (0,)
         self._image: ty.Any = None
         self._image_max: ty.Any = None
         self._image_min: ty.Any = None
@@ -488,16 +560,26 @@ class Minc2File(_MincBaseFile):
         self._info = {}
         self._labels = None
         try:
+            self._resolution = _validate_resolution(resolution)
             if not hasattr(mincfile, '__contains__') or 'minc-2.0' not in mincfile:
                 raise MincError("HDF5 file does not contain a 'minc-2.0' group")
             minc_part = mincfile['minc-2.0']
-            try:
-                image_grp = minc_part['image']['0']
-                self._image = image_grp['image']
-            except (KeyError, TypeError, AttributeError) as err:
+            img_root = minc_part.get('image') if hasattr(minc_part, 'get') else None
+            if img_root is None or not hasattr(img_root, 'items'):
+                raise MincError("MINC2 file does not contain '/minc-2.0/image' group")
+
+            available = _discover_available_resolutions(img_root)
+            self._available_resolutions = available
+            if self._resolution not in available:
                 raise MincError(
-                    "MINC2 file does not contain '/minc-2.0/image/0/image' dataset"
-                ) from err
+                    f'Resolution level {self._resolution} not available (available: {available})'
+                )
+
+            image_grp = img_root[str(self._resolution)]
+            self._image = image_grp['image']
+            base_image = (
+                img_root['0']['image'] if (self._resolution != 0 and 0 in available) else None
+            )
 
             # Global attributes: root '/' attrs overridden by '/minc-2.0' attrs
             root_attrs = {str(k): _normalize_attr_value(v) for k, v in mincfile.attrs.items()}
@@ -508,6 +590,8 @@ class Minc2File(_MincBaseFile):
             self._volume_class = _decode_attr(raw_class) if raw_class is not None else 'real___'
 
             raw_complete = self._image.attrs.get('complete')
+            if raw_complete is None and base_image is not None:
+                raw_complete = base_image.attrs.get('complete')
             if raw_complete is not None and _decode_attr(raw_complete) == 'false':
                 warnings.warn('MINC image marked incomplete (complete=false)')
 
@@ -529,10 +613,16 @@ class Minc2File(_MincBaseFile):
             if self._volume_class == 'label__':
                 h5py = _import_h5py()
                 enum_dict = h5py.check_enum_dtype(self._image.dtype)
+                if enum_dict is None and base_image is not None:
+                    enum_dict = h5py.check_enum_dtype(base_image.dtype)
                 if enum_dict is not None:
                     self._labels = {int(v): _decode_attr(k) for k, v in enum_dict.items()}
 
             self._dim_names = self._get_dimensions(self._image)
+            if not self._dim_names and base_image is not None:
+                base_dims = self._get_dimensions(base_image)
+                if len(base_dims) == len(self._shape):
+                    self._dim_names = base_dims
             if len(self._dim_names) != len(self._shape):
                 raise MincError(
                     f'Missing or invalid dimorder attribute on MINC2 image: '
@@ -540,12 +630,18 @@ class Minc2File(_MincBaseFile):
                 )
 
             dimensions = minc_part.get('dimensions')
+            raw_dim_lengths: list[int | None] = []
             for idx, name in enumerate(self._dim_names):
                 dset = (
                     dimensions[name] if (dimensions is not None and name in dimensions) else None
                 )
                 raw_attrs = dset.attrs if dset is not None else None
                 dim_dict = _normalize_dim_attrs(raw_attrs, length=self._shape[idx])
+                raw_dim_lengths.append(
+                    int(dim_dict['length'])
+                    if (raw_attrs is not None and 'length' in raw_attrs)
+                    else None
+                )
                 if dim_dict.get('spacing') == 'irregular' and dset is not None:
                     if dset.ndim >= 1 and dset.size > 0:
                         dim_dict['offsets'] = np.asarray(dset[()], dtype=np.float64).copy()
@@ -569,15 +665,79 @@ class Minc2File(_MincBaseFile):
                 if is_spatial:
                     _check_spatial_alignment(name, dim_dict)
 
+            # Update per-axis length, step, start, and width for downsampled pyramids
+            if self._resolution > 0:
+                base_shape: tuple[int, ...] | None = (
+                    tuple(int(s) for s in base_image.shape) if base_image is not None else None
+                )
+                for idx, name in enumerate(self._dim_names):
+                    dim_dict = self._dimensions[name]
+                    thumb_len = self._shape[idx]
+                    full_len = (
+                        base_shape[idx]
+                        if (base_shape is not None and len(base_shape) == len(self._shape))
+                        else raw_dim_lengths[idx]
+                    )
+                    is_spatial = name in spatial_set
+                    dim_dict['length'] = int(thumb_len)
+                    if full_len is None and not is_spatial:
+                        continue
+                    factor = _compute_thumbnail_scale_factor(full_len, thumb_len, self._resolution)
+                    if factor == 1.0:
+                        continue
+                    if name == 'vector_dimension' and 'step' not in dim_dict:
+                        continue
+                    if dim_dict.get('spacing') == 'irregular':
+                        pow2 = (1 << self._resolution) if self._resolution < 62 else None
+                        raw_off = dim_dict.get('offsets')
+                        if (
+                            pow2 is not None
+                            and full_len is not None
+                            and full_len // pow2 == thumb_len
+                            and isinstance(raw_off, np.ndarray)
+                            and raw_off.ndim == 1
+                            and raw_off.shape[0] >= thumb_len * pow2
+                        ):
+                            dim_dict['offsets'] = (
+                                raw_off[: thumb_len * pow2].reshape(thumb_len, pow2).mean(axis=1)
+                            )
+                            raw_w = dim_dict.get('widths')
+                            if (
+                                isinstance(raw_w, np.ndarray)
+                                and raw_w.ndim == 1
+                                and raw_w.shape[0] >= thumb_len * pow2
+                            ):
+                                dim_dict['widths'] = (
+                                    raw_w[: thumb_len * pow2].reshape(thumb_len, pow2).sum(axis=1)
+                                )
+                            else:
+                                dim_dict.pop('widths', None)
+                        else:
+                            dim_dict.pop('offsets', None)
+                            dim_dict.pop('widths', None)
+                    step_0 = _as_scalar_float(dim_dict['step']) if 'step' in dim_dict else 1.0
+                    start_0 = _as_scalar_float(dim_dict['start']) if 'start' in dim_dict else 0.0
+                    dim_dict['step'] = step_0 * factor
+                    dim_dict['start'] = start_0 + 0.5 * (factor - 1.0) * step_0
+                    if 'width' in dim_dict:
+                        dim_dict['width'] = _as_scalar_float(dim_dict['width']) * factor
+
             # Extract /minc-2.0/info group hierarchy into nested dicts
             info_grp = minc_part.get('info')
             if info_grp is not None and hasattr(info_grp, 'items'):
                 self._info = _extract_h5_group_info(info_grp)
 
-            # Cache valid_range / valid_min / valid_max attributes
-            self._raw_valid_range = self._image.attrs.get('valid_range')
-            self._raw_valid_min = self._image.attrs.get('valid_min')
-            self._raw_valid_max = self._image.attrs.get('valid_max')
+            # Cache valid_range / valid_min / valid_max attributes (fallback to level 0)
+            raw_vr = self._image.attrs.get('valid_range')
+            raw_vmin = self._image.attrs.get('valid_min')
+            raw_vmax = self._image.attrs.get('valid_max')
+            if raw_vr is None and raw_vmin is None and raw_vmax is None and base_image is not None:
+                raw_vr = base_image.attrs.get('valid_range')
+                raw_vmin = base_image.attrs.get('valid_min')
+                raw_vmax = base_image.attrs.get('valid_max')
+            self._raw_valid_range = raw_vr
+            self._raw_valid_min = raw_vmin
+            self._raw_valid_max = raw_vmax
 
             # Cache optional image-min / image-max datasets
             imax_ds = image_grp.get('image-max')
@@ -610,6 +770,16 @@ class Minc2File(_MincBaseFile):
             self._image = None
             self._image_max = None
             self._image_min = None
+
+    @property
+    def available_resolutions(self) -> tuple[int, ...]:
+        """Sorted tuple of available pyramid resolution levels in the file."""
+        return self._available_resolutions
+
+    @property
+    def resolution(self) -> int:
+        """Selected pyramid resolution level (``0`` is full resolution)."""
+        return self._resolution
 
     @staticmethod
     def _resolve_data_dtype(raw_dtype: np.dtype[ty.Any]) -> np.dtype[ty.Any]:
@@ -677,7 +847,7 @@ class Minc2File(_MincBaseFile):
             self._mincfile = h5py.File(buf, 'r', rdcc_nbytes=_HDF5_RDCC_NBYTES)
         else:
             self._mincfile = h5py.File(self._filename, 'r', rdcc_nbytes=_HDF5_RDCC_NBYTES)
-        image_grp = self._mincfile['minc-2.0']['image']['0']
+        image_grp = self._mincfile['minc-2.0']['image'][str(self._resolution)]
         self._image = image_grp['image']
         self._image_max = image_grp.get('image-max')
         self._image_min = image_grp.get('image-min')
@@ -698,6 +868,8 @@ class Minc2File(_MincBaseFile):
 
     def __setstate__(self, state: dict[str, ty.Any]) -> None:
         self.__dict__.update(state)
+        self.__dict__.setdefault('_resolution', 0)
+        self.__dict__.setdefault('_available_resolutions', (0,))
         self._lock = RLock()
         self._owns_file = True
         if self._keep_file_open and not getattr(self, '_closed', False):
@@ -815,7 +987,7 @@ class Minc2File(_MincBaseFile):
                 raise MincError('MINC2 file has been closed')
             h5py = _import_h5py()
             with h5py.File(self._filename, 'r', rdcc_nbytes=_HDF5_RDCC_NBYTES) as h5f:
-                dset = h5f['minc-2.0']['image']['0']['image']
+                dset = h5f['minc-2.0']['image'][str(self._resolution)]['image']
                 return self._slice_h5_dataset(dset, sliceobj, is_empty)
 
     def get_unscaled_data(self, sliceobj: ty.Any = ()) -> np.ndarray | np.generic:
@@ -892,13 +1064,160 @@ class Minc2Header(MincHeader):
     _format_name: ty.ClassVar[str] = 'MINC2'
     _supported_dtypes: ty.ClassVar[frozenset[np.dtype[ty.Any]]] = _MINC2_SUPPORTED_DTYPES
 
+    _available_resolutions: tuple[int, ...]
+    _resolution: int
+
+    def __init__(
+        self,
+        data_dtype: npt.DTypeLike = np.float32,
+        shape: Sequence[int] = (0,),
+        zooms: Sequence[float] | None = None,
+        *,
+        affine: npt.ArrayLike | None = None,
+        dim_names: Sequence[str] | None = None,
+        spatial_axes: Sequence[int] | None = None,
+        dimensions: Mapping[str, Mapping[str, ty.Any]] | None = None,
+        global_attrs: Mapping[str, ty.Any] | None = None,
+        info: Mapping[str, ty.Any] | None = None,
+        labels: Mapping[int, str] | None = None,
+        available_resolutions: Sequence[int] = (0,),
+        resolution: int = 0,
+    ) -> None:
+        super().__init__(
+            data_dtype,
+            shape,
+            zooms,
+            affine=affine,
+            dim_names=dim_names,
+            spatial_axes=spatial_axes,
+            dimensions=dimensions,
+            global_attrs=global_attrs,
+            info=info,
+            labels=labels,
+        )
+        self._available_resolutions = _normalize_available_resolutions(available_resolutions)
+        self._resolution = _validate_resolution(resolution)
+
+    def _init_metadata(
+        self,
+        *,
+        affine: npt.ArrayLike | None = None,
+        dim_names: Sequence[str] | None = None,
+        spatial_axes: Sequence[int] | None = None,
+        dimensions: Mapping[str, Mapping[str, ty.Any]] | None = None,
+        global_attrs: Mapping[str, ty.Any] | None = None,
+        info: Mapping[str, ty.Any] | None = None,
+        labels: Mapping[int, str] | None = None,
+        available_resolutions: Sequence[int] = (0,),
+        resolution: int = 0,
+    ) -> None:
+        super()._init_metadata(
+            affine=affine,
+            dim_names=dim_names,
+            spatial_axes=spatial_axes,
+            dimensions=dimensions,
+            global_attrs=global_attrs,
+            info=info,
+            labels=labels,
+        )
+        self._available_resolutions = _normalize_available_resolutions(available_resolutions)
+        self._resolution = _validate_resolution(resolution)
+
+    @classmethod
+    def _from_raw_fields(
+        klass,
+        *,
+        data_dtype: npt.DTypeLike,
+        shape: Sequence[int],
+        zooms: Sequence[float] | None,
+        affine: npt.ArrayLike | None,
+        dim_names: Sequence[str] | None,
+        spatial_axes: Sequence[int] | None,
+        dimensions: Mapping[str, Mapping[str, ty.Any]] | None,
+        global_attrs: Mapping[str, ty.Any] | None,
+        info: Mapping[str, ty.Any] | None,
+        labels: Mapping[int, str] | None,
+        available_resolutions: Sequence[int] = (0,),
+        resolution: int = 0,
+    ) -> Self:
+        hdr = super()._from_raw_fields(
+            data_dtype=data_dtype,
+            shape=shape,
+            zooms=zooms,
+            affine=affine,
+            dim_names=dim_names,
+            spatial_axes=spatial_axes,
+            dimensions=dimensions,
+            global_attrs=global_attrs,
+            info=info,
+            labels=labels,
+        )
+        hdr._available_resolutions = _normalize_available_resolutions(available_resolutions)
+        hdr._resolution = _validate_resolution(resolution)
+        return hdr
+
+    @classmethod
+    def _from_minc_file(klass, minc_file: _MincBaseFile) -> Self:
+        hdr = super()._from_minc_file(minc_file)
+        if isinstance(minc_file, Minc2File):
+            hdr._available_resolutions = minc_file.available_resolutions
+            hdr._resolution = minc_file.resolution
+        return hdr
+
+    @property
+    def available_resolutions(self) -> tuple[int, ...]:
+        """Sorted tuple of available pyramid resolution levels (e.g. ``(0,)`` or ``(0, 1, 2)``)."""
+        return self._available_resolutions
+
+    @property
+    def resolution(self) -> int:
+        """Loaded pyramid resolution level (``0`` is full resolution)."""
+        return self._resolution
+
+    def copy(self) -> Self:
+        """Return an independent deep copy of this header."""
+        hdr = super().copy()
+        hdr._available_resolutions = self._available_resolutions
+        hdr._resolution = self._resolution
+        return hdr
+
+    def __eq__(self, other: object) -> bool:
+        if not super().__eq__(other):
+            return False
+        assert isinstance(other, Minc2Header)
+        return (
+            self._available_resolutions == other._available_resolutions
+            and self._resolution == other._resolution
+        )
+
+    def __repr__(self) -> str:
+        base = super().__repr__()
+        if len(self._available_resolutions) > 1 or self._resolution != 0:
+            extra = (
+                f', available_resolutions={self._available_resolutions!r}, '
+                f'resolution={self._resolution!r}'
+            )
+            return base[:-1] + extra + ')'
+        return base
+
+    def __str__(self) -> str:
+        base = super().__str__()
+        if len(self._available_resolutions) > 1 or self._resolution != 0:
+            lines = base.splitlines()
+            res_line = (
+                f'resolution      : {self._resolution} (available: {self._available_resolutions})'
+            )
+            lines.insert(-1, res_line)
+            return '\n'.join(lines)
+        return base
+
     @classmethod
     def may_contain_header(klass, binaryblock: bytes) -> bool:
         """Return True if ``binaryblock`` starts with the 8-byte HDF5 signature."""
         return binaryblock[:8] == b'\x89HDF\r\n\x1a\n'
 
     @classmethod
-    def from_fileobj(klass, fileobj: io.IOBase) -> Self:
+    def from_fileobj(klass, fileobj: io.IOBase, *, resolution: int = 0) -> Self:
         """Read a :class:`Minc2Header` from a binary file-like object.
 
         The caller's ``fileobj`` is never closed.
@@ -907,12 +1226,16 @@ class Minc2Header(MincHeader):
         ----------
         fileobj : io.IOBase
             Binary file-like object positioned at the start of a MINC2 stream.
+        resolution : int, optional
+            Multi-resolution pyramid level under ``/minc-2.0/image/<resolution>``.
+            Default ``0`` loads full resolution.
 
         Returns
         -------
         header : Minc2Header
             Populated in-memory header instance.
         """
+        resolution = _validate_resolution(resolution)
         h5py = _import_h5py()
         buf: io.BytesIO | None = None
         h5f: ty.Any = None
@@ -925,7 +1248,13 @@ class Minc2Header(MincHeader):
                 h5f = h5py.File(buf, 'r', rdcc_nbytes=_HDF5_RDCC_NBYTES)
             else:
                 h5f = h5py.File(_NoCloseWrapper(fileobj), 'r', rdcc_nbytes=_HDF5_RDCC_NBYTES)
-            minc_file = Minc2File(h5f, _owns_file=True, _keep_file_open=True, _buf=buf)
+            minc_file = Minc2File(
+                h5f,
+                resolution=resolution,
+                _owns_file=True,
+                _keep_file_open=True,
+                _buf=buf,
+            )
             return klass._from_minc_file(minc_file)
         finally:
             if minc_file is not None:
@@ -1016,6 +1345,8 @@ class Minc2Header(MincHeader):
             for n in dim_names
         )
         self._zooms = zooms
+        self._available_resolutions = (0,)
+        self._resolution = 0
 
 
 class Minc2Image(_MincBaseImage):
@@ -1073,6 +1404,7 @@ class Minc2Image(_MincBaseImage):
         mmap: bool | ty.Literal['c', 'r'] = True,
         keep_file_open: bool | None = None,
         out_of_range: OutOfRangeMode = 'clip',
+        resolution: int = 0,
     ) -> Self:
         """Create a :class:`Minc2Image` from a ``file_map`` mapping.
 
@@ -1088,6 +1420,9 @@ class Minc2Image(_MincBaseImage):
             demand when reading voxel slices.
         out_of_range : {'clip', 'extrapolate', 'nan'}, optional
             Handling for integer voxels outside ``valid_range`` during scaling.
+        resolution : int, optional
+            Multi-resolution pyramid level under ``/minc-2.0/image/<resolution>``.
+            Default ``0`` loads full resolution.
 
         Returns
         -------
@@ -1096,6 +1431,7 @@ class Minc2Image(_MincBaseImage):
         """
         _, keep_file_open = _validate_open_params(mmap, keep_file_open)
         out_of_range = _validate_out_of_range(out_of_range)
+        resolution = _validate_resolution(resolution)
         h5py = _import_h5py()
 
         holder = file_map['image']
@@ -1119,6 +1455,7 @@ class Minc2Image(_MincBaseImage):
                     h5f = h5py.File(_NoCloseWrapper(fobj), 'r', rdcc_nbytes=_HDF5_RDCC_NBYTES)
                 minc_file = Minc2File(
                     h5f,
+                    resolution=resolution,
                     _owns_file=True,
                     _keep_file_open=True,
                     _buf=buf,
@@ -1137,6 +1474,7 @@ class Minc2Image(_MincBaseImage):
                     h5f = h5py.File(buf, 'r', rdcc_nbytes=_HDF5_RDCC_NBYTES)
                     minc_file = Minc2File(
                         h5f,
+                        resolution=resolution,
                         _filename=fname,
                         _owns_file=True,
                         _keep_file_open=True,
@@ -1148,6 +1486,7 @@ class Minc2Image(_MincBaseImage):
                     h5f = h5py.File(fname, 'r', rdcc_nbytes=_HDF5_RDCC_NBYTES)
                     minc_file = Minc2File(
                         h5f,
+                        resolution=resolution,
                         _filename=fname,
                         _owns_file=True,
                         _keep_file_open=keep_file_open,
@@ -1176,6 +1515,118 @@ class Minc2Image(_MincBaseImage):
                     except Exception:
                         pass
             raise
+
+    @classmethod
+    def from_filename(
+        klass,
+        filename: FileSpec,
+        *,
+        mmap: bool | ty.Literal['c', 'r'] = True,
+        keep_file_open: bool | None = None,
+        out_of_range: OutOfRangeMode = 'clip',
+        resolution: int = 0,
+    ) -> Self:
+        """Create a :class:`Minc2Image` from a filesystem path.
+
+        Parameters
+        ----------
+        filename : str or os.PathLike
+            Path to MINC2 file (``.mnc``, ``.mnc2``, or compressed variants).
+        mmap : {True, False, 'c', 'r'}, optional
+            Validated for interface consistency with other image classes.
+        keep_file_open : {None, True, False}, optional
+            Whether to keep the HDF5 file handle open for the lifetime of the
+            array proxy.  ``None`` uses
+            ``nibabel.arrayproxy.KEEP_FILE_OPEN_DEFAULT``.
+        out_of_range : {'clip', 'extrapolate', 'nan'}, optional
+            Policy for integer voxels outside ``valid_range`` during scaling.
+            Default is ``'clip'``.
+        resolution : int, optional
+            Multi-resolution pyramid level under ``/minc-2.0/image/<resolution>``.
+            Default ``0`` loads full resolution.
+
+        Returns
+        -------
+        img : Minc2Image
+            Loaded MINC2 image instance.
+        """
+        _validate_open_params(mmap, keep_file_open)
+        _validate_out_of_range(out_of_range)
+        resolution = _validate_resolution(resolution)
+        file_map = klass.filespec_to_file_map(filename)
+        return klass.from_file_map(
+            file_map,
+            mmap=mmap,
+            keep_file_open=keep_file_open,
+            out_of_range=out_of_range,
+            resolution=resolution,
+        )
+
+    @classmethod
+    def from_stream(
+        klass,
+        io_obj: io.IOBase,
+        *,
+        out_of_range: OutOfRangeMode = 'clip',
+        resolution: int = 0,
+    ) -> Self:
+        """Load a :class:`Minc2Image` from a readable binary stream.
+
+        Parameters
+        ----------
+        io_obj : io.IOBase
+            Readable binary stream.
+        out_of_range : {'clip', 'extrapolate', 'nan'}, optional
+            Policy for integer voxels outside ``valid_range`` during scaling.
+        resolution : int, optional
+            Multi-resolution pyramid level under ``/minc-2.0/image/<resolution>``.
+            Default ``0`` loads full resolution.
+
+        Returns
+        -------
+        img : Minc2Image
+            Loaded MINC2 image instance.
+        """
+        out_of_range = _validate_out_of_range(out_of_range)
+        resolution = _validate_resolution(resolution)
+        if not io_obj.seekable():
+            io_obj = io.BytesIO(io_obj.read())
+        return klass.from_file_map(
+            klass._filemap_from_iobase(io_obj),
+            out_of_range=out_of_range,
+            resolution=resolution,
+        )
+
+    @classmethod
+    def from_bytes(
+        klass,
+        bytestring: bytes,
+        *,
+        out_of_range: OutOfRangeMode = 'clip',
+        resolution: int = 0,
+    ) -> Self:
+        """Construct a :class:`Minc2Image` from an in-memory byte string.
+
+        Parameters
+        ----------
+        bytestring : bytes
+            Byte string containing a MINC2 HDF5 image.
+        out_of_range : {'clip', 'extrapolate', 'nan'}, optional
+            Policy for integer voxels outside ``valid_range`` during scaling.
+        resolution : int, optional
+            Multi-resolution pyramid level under ``/minc-2.0/image/<resolution>``.
+            Default ``0`` loads full resolution.
+
+        Returns
+        -------
+        img : Minc2Image
+            Loaded MINC2 image instance.
+        """
+        return klass.from_stream(
+            io.BytesIO(bytestring),
+            out_of_range=out_of_range,
+            resolution=resolution,
+        )
 
     def to_filename(self, filename: FileSpec, **kwargs: ty.Any) -> None:
         """Write image to MINC2 file implied by ``filename``.
