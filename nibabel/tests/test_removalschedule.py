@@ -16,6 +16,13 @@ MODULE_SCHEDULE = [
 
 OBJECT_SCHEDULE = [
     (
+        '9.0.0',
+        [
+            ('nibabel.minc1', '_Minc1ImageMeta'),
+            ('nibabel.minc2', 'Hdf5Bunch'),
+        ],
+    ),
+    (
         '8.0.0',
         [
             ('nibabel.casting', 'as_int'),
