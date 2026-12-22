@@ -591,6 +591,21 @@ def test_copy():
     assert proxy._lock is copied._lock
 
 
+@pytest.mark.parametrize('order', ('C', 'F'))
+def test_copy_reshape_keep_order(order):
+    shape = (2, 3, 4)
+    arr = np.arange(24, dtype=np.int16).reshape(shape, order=order)
+    fobj = BytesIO(arr.tobytes(order=order))
+    for klass in (ArrayProxy, CArrayProxy):
+        prox = klass(fobj, (shape, arr.dtype), order=order)
+        copied = prox.copy()
+        assert copied.order == order
+        assert_array_equal(np.asanyarray(copied), arr)
+        reshaped = prox.reshape((4, 6))
+        assert reshaped.order == order
+        assert_array_equal(np.asanyarray(reshaped), arr.reshape((4, 6), order=order))
+
+
 def test_copy_with_indexed_gzip_handle(tmp_path):
     indexed_gzip = pytest.importorskip('indexed_gzip')
 
