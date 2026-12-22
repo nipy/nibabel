@@ -19,11 +19,14 @@ images.
 
 .. note::
 
-   :class:`~nibabel.minc1.Minc1Image` is read-only.
-   :class:`~nibabel.minc2.Minc2Image` supports both reading and writing
-   ``libminc``-compatible MINC2 (HDF5) files when ``h5py >= 3.11`` is
-   installed. Saving a MINC1 or NIfTI image to ``.mnc`` or ``.mnc2`` via
-   :func:`nibabel.loadsave.save` automatically writes MINC2 format.
+   Both :class:`~nibabel.minc1.Minc1Image` and
+   :class:`~nibabel.minc2.Minc2Image` support reading and writing
+   ``libminc``-compatible MINC files. :class:`~nibabel.minc1.Minc1Image` uses
+   NiBabel's vendored pure-Python NetCDF-3 reader/writer with **zero optional
+   dependencies**, while :class:`~nibabel.minc2.Minc2Image` reads and writes
+   MINC2 (HDF5) files when ``h5py >= 3.11`` is installed. Saving a NIfTI or
+   other spatial image to ``.mnc`` via :func:`nibabel.loadsave.save` prefers
+   MINC2 when ``h5py`` is available and falls back to MINC1 otherwise.
 
 *************
 Preliminaries
@@ -44,10 +47,10 @@ MINC1 versus MINC2
 NiBabel supports both major versions of the MINC format through two sibling
 image classes:
 
-* :class:`~nibabel.minc1.Minc1Image` reads **MINC1** files stored in the
-  classic NetCDF-3 container format (both CDF-1 32-bit and CDF-2 64-bit
+* :class:`~nibabel.minc1.Minc1Image` reads and writes **MINC1** files stored
+  in the classic NetCDF-3 container format (both CDF-1 32-bit and CDF-2 64-bit
   offsets). MINC1 support is built in using NiBabel's vendored pure-Python
-  NetCDF-3 reader and requires **zero optional dependencies**.
+  NetCDF-3 reader/writer and requires **zero optional dependencies**.
 * :class:`~nibabel.minc2.Minc2Image` reads and writes **MINC2** files stored
   in the HDF5 container format (under the ``/minc-2.0`` group). MINC2 support
   requires h5py_ ``>= 3.11``, which can be installed via pip_ using the
@@ -116,10 +119,10 @@ Loading from bytes or streams
 =============================
 
 Both :class:`~nibabel.minc1.Minc1Image` and
-:class:`~nibabel.minc2.Minc2Image` implement the read methods of
+:class:`~nibabel.minc2.Minc2Image` implement
 :class:`~nibabel.filebasedimages.SerializableImage`, allowing you to load
-MINC images directly from in-memory bytes or seekable file-like streams
-without closing caller-owned streams:
+and serialize MINC images directly from in-memory bytes or seekable file-like
+streams without closing caller-owned streams:
 
 >>> with open(minc1_fname, 'rb') as fobj:
 ...     raw_bytes = fobj.read()
@@ -133,6 +136,59 @@ without closing caller-owned streams:
 ...     _ = from_stream.get_fdata()
 ...     bio.closed
 False
+
+MINC2 multi-resolution pyramids
+===============================
+
+MINC2 files can store lower-resolution downsampled thumbnails under
+``/minc-2.0/image/1``, ``/minc-2.0/image/2``, ..., alongside the
+full-resolution volume at ``/minc-2.0/image/0``.
+:class:`~nibabel.minc2.Minc2Header` exposes the sorted available resolution
+levels (skipping empty placeholder groups left by ``libminc``) and the
+currently loaded level via
+:attr:`~nibabel.minc2.Minc2Header.available_resolutions` and
+:attr:`~nibabel.minc2.Minc2Header.resolution`.
+
+Pass ``resolution=k`` to :func:`nibabel.load`,
+:meth:`~nibabel.minc2.Minc2Image.from_filename`,
+:meth:`~nibabel.minc2.Minc2Image.from_file_map`,
+:meth:`~nibabel.minc2.Minc2Image.from_bytes`,
+:meth:`~nibabel.minc2.Minc2Image.from_stream`, or
+:meth:`~nibabel.minc2.Minc2Header.from_fileobj` to load a specific pyramid
+level. For ``resolution > 0``, NiBabel scales per-axis ``step`` (and ``width``)
+by the downsampling factor :math:`f` (``2**resolution`` for standard
+``libminc`` floor-division pyramids) and shifts ``start`` by
+:math:`\frac{f - 1}{2}\cdot\text{step}_0` so ``img.shape``,
+``img.header.get_zooms()``, and ``img.affine`` accurately describe the voxel
+centers of the loaded thumbnail:
+
+.. doctest::
+   :skipif: not __import__('nibabel').Minc2Image.rw
+
+   >>> import tempfile
+   >>> import h5py
+   >>> full_data = np.arange(8 * 8 * 8, dtype=np.float32).reshape((8, 8, 8))
+   >>> full_aff = np.diag([2.0, 2.0, 2.0, 1.0])
+   >>> with tempfile.TemporaryDirectory() as tmpdir:
+   ...     pyr_path = os.path.join(tmpdir, 'pyramid.mnc')
+   ...     nib.Minc2Image(full_data, full_aff).to_filename(pyr_path)
+   ...     thumb = full_data.reshape(4, 2, 4, 2, 4, 2).mean(axis=(1, 3, 5))
+   ...     with h5py.File(pyr_path, 'r+') as h5f:
+   ...         grp1 = h5f['minc-2.0']['image'].create_group('1')
+   ...         _ = grp1.create_dataset('image', data=thumb)
+   ...     im0 = nib.load(pyr_path)
+   ...     im1 = nib.Minc2Image.from_filename(pyr_path, resolution=1)
+   ...     np.allclose(im1.get_fdata(), thumb)
+   True
+   >>> im0.header.available_resolutions, im1.header.resolution
+   ((0, 1), 1)
+   >>> im1.shape, im1.header.get_zooms()
+   ((4, 4, 4), (4.0, 4.0, 4.0))
+   >>> im1.affine[:3, 3]
+   array([1., 1., 1.])
+
+Requesting an unavailable or invalid resolution level raises
+:class:`~nibabel.minc2.MincError`.
 
 ******************
 Coordinate systems
@@ -326,6 +382,9 @@ Key header attributes and methods
 * ``header.labels``: Dictionary mapping integer label values to label names
   (``dict[int, str]``) extracted from HDF5 ``H5T_ENUM`` datatypes on MINC2
   label volumes (``volume_class == 'label__'``), or ``None`` otherwise.
+* ``header.available_resolutions``, ``header.resolution`` *(MINC2)*: Sorted
+  tuple of non-empty pyramid resolution levels present in the file (for
+  example ``(0,)`` or ``(0, 1, 2, 3)``) and the currently loaded level.
 * ``header.history``, ``header.ident``, ``header.minc_version``,
   ``header.volume_class``: Convenience string properties for common global
   attributes.
@@ -363,31 +422,89 @@ never closed):
 >>> hdr_only == hdr
 True
 
-********************
-Writing MINC2 images
-********************
+*******************
+Writing MINC images
+*******************
 
-When ``h5py >= 3.11`` is installed (``nib.Minc2Image.rw is True``), NiBabel
-writes ``libminc``-compatible MINC2 (HDF5) files via :func:`nibabel.save`,
-:meth:`~nibabel.minc2.Minc2Image.to_filename`,
-:meth:`~nibabel.minc2.Minc2Image.to_file_map`,
-:meth:`~nibabel.minc2.Minc2Image.to_bytes`, and
-:meth:`~nibabel.minc2.Minc2Image.to_stream`.
+Both :class:`~nibabel.minc1.Minc1Image` (NetCDF-3, zero optional
+dependencies) and :class:`~nibabel.minc2.Minc2Image` (HDF5, requires
+``h5py >= 3.11``) write ``libminc``-compatible files via :func:`nibabel.save`,
+``to_filename``, ``to_file_map``, ``to_bytes``, ``to_stream``, and header
+``write_to``. Uncompressed ``.mnc`` (and ``.mnc2`` for MINC2) as well as
+compressed ``.gz``, ``.bz2``, and ``.zst`` outputs are supported.
 
-Saving arrays and converting formats
-====================================
+Format selection when saving to ``.mnc``
+========================================
 
-Any 3D or higher-dimensional spatial image with an invertible 4x4 affine can
-be saved directly to ``.mnc`` or ``.mnc2`` (uncompressed or compressed with
-``.gz``, ``.bz2``, or ``.zst``):
+Because MINC1 and MINC2 share the ``.mnc`` extension, :func:`nibabel.save`
+selects the output format as follows:
+
+* Saving an existing :class:`~nibabel.minc1.Minc1Image` to ``.mnc`` (or
+  ``.mnc.gz``/``.bz2``/``.zst``) writes **MINC1** directly (with or without
+  ``h5py``).
+* Saving an existing :class:`~nibabel.minc2.Minc2Image` to ``.mnc`` or
+  ``.mnc2`` writes **MINC2** (requires ``h5py >= 3.11``).
+* Saving another spatial image (such as a :class:`~nibabel.nifti1.Nifti1Image`)
+  to ``.mnc`` prefers **MINC2** when ``h5py >= 3.11`` is installed
+  (``nib.Minc2Image.rw is True``) and automatically falls back to **MINC1**
+  when ``h5py`` is absent.
+* Saving any image to ``.mnc2`` always writes **MINC2** (converting a
+  :class:`~nibabel.minc1.Minc1Image` losslessly to MINC2 when ``h5py`` is
+  installed, or raising ``ImportError`` with installation instructions when
+  ``h5py`` is absent).
+
+Writing MINC1 images (zero optional dependencies)
+=================================================
+
+:class:`~nibabel.minc1.Minc1Image` writes classic NetCDF-3 files directly
+through NiBabel's vendored pure-Python NetCDF-3 writer (automatically
+selecting 32-bit CDF-1 for normal volumes and 64-bit CDF-2 for volumes
+exceeding 2 GiB):
+
+>>> import tempfile
+>>> data = np.arange(24, dtype=np.float32).reshape((2, 3, 4))
+>>> affine = np.diag([2.0, 2.0, 3.0, 1.0])
+>>> affine[:3, 3] = [-10.0, -20.0, -30.0]
+>>> m1_img = nib.Minc1Image(data, affine)
+>>> with tempfile.TemporaryDirectory() as tmpdir:
+...     m1_path = os.path.join(tmpdir, 'example_minc1.mnc.gz')
+...     nib.save(m1_img, m1_path)
+...     loaded_m1 = nib.load(m1_path)
+...     isinstance(loaded_m1, nib.Minc1Image), loaded_m1.shape, loaded_m1.get_data_dtype().name
+(True, (2, 3, 4), 'float32')
+>>> np.allclose(loaded_m1.affine, affine)
+True
+
+Re-saving a loaded :class:`~nibabel.minc1.Minc1Image` preserves its MINC1
+format, metadata, and per-slice scaling losslessly (and requires no ``h5py``):
+
+>>> with tempfile.TemporaryDirectory() as tmpdir:
+...     m1_gz = os.path.join(tmpdir, 'tiny_copy.mnc.gz')
+...     nib.save(img, m1_gz)
+...     rt_m1 = nib.load(m1_gz)
+...     isinstance(rt_m1, nib.Minc1Image), rt_m1.header.dim_names
+(True, ('zspace', 'yspace', 'xspace'))
+>>> np.array_equal(rt_m1.get_fdata(), img.get_fdata())
+True
+
+You can also serialize to bytes or temporarily override the output storage
+dtype without mutating the image header:
+
+>>> m1_bytes = m1_img.to_bytes(dtype=np.int16)
+>>> rt_m1_i16 = nib.Minc1Image.from_bytes(m1_bytes)
+>>> rt_m1_i16.get_data_dtype().name, m1_img.get_data_dtype().name
+('int16', 'float32')
+
+Writing MINC2 images (requires ``h5py >= 3.11``)
+================================================
+
+When ``h5py >= 3.11`` is installed (``nib.Minc2Image.rw is True``), any 3D or
+higher-dimensional spatial image with an invertible 4x4 affine can be saved to
+MINC2 (``.mnc`` or ``.mnc2``, uncompressed or compressed):
 
 .. doctest::
    :skipif: not __import__('nibabel').Minc2Image.rw
 
-   >>> import tempfile
-   >>> data = np.arange(24, dtype=np.float32).reshape((2, 3, 4))
-   >>> affine = np.diag([2.0, 2.0, 3.0, 1.0])
-   >>> affine[:3, 3] = [-10.0, -20.0, -30.0]
    >>> m2_img = nib.Minc2Image(data, affine)
    >>> with tempfile.TemporaryDirectory() as tmpdir:
    ...     out_path = os.path.join(tmpdir, 'example.mnc')
@@ -398,46 +515,59 @@ be saved directly to ``.mnc`` or ``.mnc2`` (uncompressed or compressed with
    >>> np.allclose(loaded.affine, affine)
    True
 
-:func:`nibabel.save` automatically converts :class:`~nibabel.nifti1.Nifti1Image`
-and :class:`~nibabel.minc1.Minc1Image` instances to
-:class:`~nibabel.minc2.Minc2Image` when saving to ``.mnc`` or ``.mnc2`` (and
-preserves MINC1 metadata and slice scaling losslessly):
+Saving a :class:`~nibabel.nifti1.Nifti1Image` to ``.mnc`` (when ``h5py`` is
+installed) or converting a :class:`~nibabel.minc1.Minc1Image` to ``.mnc2``
+writes MINC2 automatically and preserves MINC1 metadata and slice scaling
+losslessly:
 
 .. doctest::
    :skipif: not __import__('nibabel').Minc2Image.rw
 
    >>> with tempfile.TemporaryDirectory() as tmpdir:
-   ...     gz_path = os.path.join(tmpdir, 'from_minc1.mnc.gz')
-   ...     nib.save(img, gz_path)
-   ...     rt = nib.load(gz_path)
+   ...     m2_path = os.path.join(tmpdir, 'from_minc1.mnc2.gz')
+   ...     nib.save(img, m2_path)
+   ...     rt = nib.load(m2_path)
    ...     isinstance(rt, nib.Minc2Image), rt.header.dim_names
    (True, ('zspace', 'yspace', 'xspace'))
    >>> np.array_equal(rt.get_fdata(), img.get_fdata())
    True
 
+>>> # NIfTI -> .mnc selects MINC2 when h5py is installed, else MINC1:
+>>> nii = nib.Nifti1Image(data, affine)
+>>> with tempfile.TemporaryDirectory() as tmpdir:
+...     auto_path = os.path.join(tmpdir, 'from_nifti.mnc')
+...     nib.save(nii, auto_path)
+...     auto_img = nib.load(auto_path)
+...     expected_cls = nib.Minc2Image if nib.Minc2Image.rw else nib.Minc1Image
+...     isinstance(auto_img, expected_cls) and np.allclose(auto_img.affine, affine)
+True
+
 Supported data types and volume classes
 =======================================
 
-:class:`~nibabel.minc2.Minc2Image` supports writing ``uint8``, ``int8``,
-``uint16``, ``int16``, ``uint32``, ``int32``, ``float32``, ``float64``,
-``complex64``, and ``complex128`` (64-bit integers are rejected by
-``libminc2`` and raise :class:`~nibabel.spatialimages.HeaderDataError`):
+* :class:`~nibabel.minc1.Minc1Image` supports writing 8 NetCDF-3 voxel types:
+  ``uint8``, ``int8``, ``uint16``, ``int16``, ``uint32``, ``int32``,
+  ``float32``, and ``float64``. Complex and 64-bit integer dtypes are not
+  supported in MINC1 and raise :class:`~nibabel.spatialimages.HeaderDataError`.
+* :class:`~nibabel.minc2.Minc2Image` supports all 8 MINC1 types plus
+  ``complex64`` and ``complex128`` (64-bit integers are rejected by
+  ``libminc2`` and raise :class:`~nibabel.spatialimages.HeaderDataError`):
 
-* **Floating-point** (``float32``, ``float64``): Stored unscaled, preserving
-  exact floating-point values and ``NaN`` entries.
-* **Scaled integer** (``volume_class='real___'``): Integer arrays fitting
-  within the target dtype bounds are stored losslessly with identity scaling;
-  floating-point arrays saved to integer storage dtypes are linearly quantized
-  using scalar or per-slice ``image-min``/``image-max`` datasets.
-* **Unscaled integer and label** (``volume_class='integer'`` or
-  ``'label__'``): Stored directly without ``image-min``/``image-max`` scaling.
-  When ``header.labels`` is set on a ``'label__'`` image, an HDF5 enumeration
-  (``H5T_ENUM``) datatype is written.
-* **Complex** (``complex64``, ``complex128``): Stored as an HDF5 compound
-  ``('real', 'imag')`` dataset with ``volume_class='complex'``.
+  * **Floating-point** (``float32``, ``float64``): Stored unscaled, preserving
+    exact floating-point values and ``NaN`` entries.
+  * **Scaled integer** (``volume_class='real___'``): Integer arrays fitting
+    within the target dtype bounds are stored losslessly with identity scaling;
+    floating-point arrays saved to integer storage dtypes are linearly
+    quantized using scalar or per-slice ``image-min``/``image-max`` datasets.
+  * **Unscaled integer and label** (``volume_class='integer'`` or
+    ``'label__'``, MINC2): Stored directly without ``image-min``/``image-max``
+    scaling. When ``header.labels`` is set on a ``'label__'`` image, an HDF5
+    enumeration (``H5T_ENUM``) datatype is written.
+  * **Complex** (``complex64``, ``complex128``, MINC2): Stored as an HDF5
+    compound ``('real', 'imag')`` dataset with ``volume_class='complex'``.
 
-You can temporarily override the output storage dtype on save without mutating
-the image header:
+You can temporarily override the output storage dtype on MINC2 save as well
+without mutating the image header:
 
 .. doctest::
    :skipif: not __import__('nibabel').Minc2Image.rw
@@ -449,6 +579,18 @@ the image header:
 
 ``libminc`` compatibility
 =========================
+
+Written MINC1 files follow the ``libminc`` NetCDF-3 conventions:
+
+* Classic NetCDF-3 CDF-1 (32-bit offsets) with automatic switch to CDF-2
+  (64-bit offsets) for large volumes.
+* ``rootvariable`` hierarchy with ``children`` pointers, flattened
+  ``header.info`` group variables, regular scalar or irregular 1D dimension
+  variables (omitting any NetCDF variable for ``vector_dimension``), and
+  ``image-min``/``image-max`` as ``NC_DOUBLE``.
+* ``image`` variable always defined last, with ``valid_range`` encoded as
+  ``NC_DOUBLE``, ``complete=b'true_'``, and big-endian signed/unsigned integer
+  bit-reinterpretation matching ``libminc``.
 
 Written MINC2 files follow the ``libminc`` / ``minc-toolkit`` HDF5
 conventions:
