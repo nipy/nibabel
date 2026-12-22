@@ -196,6 +196,12 @@ def save(img: FileBasedImage, filename: FileSpec, **kwargs) -> None:
         writable_klasses = [klass for klass in valid_klasses if klass.rw]
         if writable_klasses:
             valid_klasses = writable_klasses
+        if lext == '.mnc':
+            # Prefer MINC2 over MINC1 for cross-format .mnc saves when writable
+            from .minc2 import Minc2Image
+
+            if Minc2Image in valid_klasses:
+                valid_klasses = [Minc2Image] + [k for k in valid_klasses if k is not Minc2Image]
 
         # Got a list of valid extensions, but that's no guarantee
         #   the file conversion will work. So, try each image

@@ -6,30 +6,37 @@
 #   copyright and license terms.
 #
 ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ### ##
-"""Read MINC1 (NetCDF-3) format images.
+"""Read and write MINC1 (NetCDF-3) format images.
 
 MINC1 images use the NetCDF-3 classic or 64-bit offset binary container
-(``CDF\\x01`` / ``CDF\\x02``) and are read using NiBabel's built-in pure-Python
-NetCDF reader with zero optional dependencies.
+(``CDF\\x01`` / ``CDF\\x02``) and are read and written using NiBabel's built-in
+pure-Python NetCDF implementation with zero optional dependencies.
 """
 
 from __future__ import annotations
 
+import io
 import os
 import sys
+import tempfile
 import typing as ty
 import warnings
+from collections.abc import Mapping
 
 import numpy as np
 
 from ._mincbase import (
     _MINC1_SUPPORTED_DTYPES,
+    _SPATIAL_DEFAULT_COS,
     MincError,
     MincHeader,
     MincImageArrayProxy,
     OutOfRangeMode,
     _check_spatial_alignment,
     _decode_attr,
+    _decompose_minc_affine,
+    _deep_copy_meta,
+    _encode_minc_bytes,
     _extract_valid_range,
     _has_scalar_bool,
     _is_empty_sliceobj,
@@ -39,21 +46,26 @@ from ._mincbase import (
     _NoCloseWrapper,
     _normalize_attr_value,
     _normalize_dim_attrs,
+    _quantize_minc_data,
     _validate_open_params,
     _validate_out_of_range,
+    _validate_proxy_raw_scale,
     _validate_spacing,
 )
 from .deprecated import deprecate_with_version
 from .externals.netcdf import netcdf_file
+from .fileholders import FileHolderError
 from .filename_parser import splitext_addext
+from .openers import ImageOpener
+from .pkg_info import __version__
+from .spatialimages import HeaderDataError
 
 if ty.TYPE_CHECKING:
-    import io
-
     import numpy.typing as npt
 
     from ._typing import Self
     from .fileholders import FileMap
+    from .filename_parser import FileSpec
 
 __all__ = [
     'Minc1File',
@@ -63,6 +75,7 @@ __all__ = [
     'MincHeader',
     'MincImageArrayProxy',
     'load',
+    'save',
 ]
 
 _dt_dict: dict[tuple[str, str], type[np.integer[ty.Any]]] = {
@@ -84,6 +97,393 @@ _default_nc_dt: dict[str, type[np.integer[ty.Any]]] = {
 _MINC1_RESERVED_VARS: frozenset[str] = frozenset(
     {'rootvariable', 'image', 'image-min', 'image-max'}
 )
+
+_MINC_STD_VARID_STR: str = 'MINC standard variable'
+_MINC_STD_VERSION_STR: str = 'MINC Version    1.0'
+_MINC_STD_VARID: bytes = b'MINC standard variable'
+_MINC_STD_VERSION: bytes = b'MINC Version    1.0'
+
+# Automatically switch to CDF-2 (64-bit offsets) above 2 GiB - 1 MiB
+_CDF2_THRESHOLD: int = (1 << 31) - (1 << 20)
+
+_MINC1_NC_TYPE_MAP: dict[np.dtype[ty.Any], tuple[str, bytes | None]] = {
+    np.dtype(np.uint8): ('b', b'unsigned'),
+    np.dtype(np.int8): ('b', b'signed__'),
+    np.dtype(np.uint16): ('h', b'unsigned'),
+    np.dtype(np.int16): ('h', b'signed__'),
+    np.dtype(np.uint32): ('i', b'unsigned'),
+    np.dtype(np.int32): ('i', b'signed__'),
+    np.dtype(np.float32): ('f', None),
+    np.dtype(np.float64): ('d', None),
+}
+
+
+class _NoCloseWritableWrapper(_NoCloseWrapper):
+    """Writable file-like proxy delegating I/O while suppressing ``close()``."""
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        return self._fobj.write(data)
+
+    def writable(self) -> bool:
+        return bool(getattr(self._fobj, 'writable', lambda: True)())
+
+
+def _encode_nc_attr(val: ty.Any) -> ty.Any:
+    """Encode a Python/NumPy attribute value for NetCDF-3 MINC1 storage."""
+    if isinstance(val, (str, np.str_, bytes, bytearray, np.bytes_)):
+        return bytes(_encode_minc_bytes(str(val) if isinstance(val, np.str_) else val))
+    if isinstance(val, (bool, np.bool_)):
+        return np.int32(int(val))
+    if isinstance(val, (int, np.integer)):
+        iv = int(val)
+        if -(1 << 31) <= iv < (1 << 31):
+            return np.int32(iv)
+        return np.float64(iv)
+    if isinstance(val, (float, np.floating)):
+        return np.float64(val)
+    if isinstance(val, np.ndarray):
+        if val.dtype.kind in ('U', 'S'):
+            if val.ndim == 0 or val.size == 1:
+                item = val.item()
+                return bytes(_encode_minc_bytes(str(item) if isinstance(item, np.str_) else item))
+            return b'\n'.join(
+                bytes(_encode_minc_bytes(str(x) if isinstance(x, np.str_) else x))
+                for x in val.flat
+            )
+        if val.dtype.kind == 'O':
+            items = list(val.flat)
+            if not items:
+                return b''
+            if all(isinstance(x, (str, np.str_, bytes, bytearray, np.bytes_)) for x in items):
+                return b'\n'.join(
+                    bytes(_encode_minc_bytes(str(x) if isinstance(x, np.str_) else x))
+                    for x in items
+                )
+            return _encode_nc_attr(np.asarray(val, dtype='>f8'))
+        if val.ndim == 0 or val.size == 1:
+            return _encode_nc_attr(val.item())
+        if val.size == 0:
+            if val.dtype.kind == 'f':
+                return np.empty((0,), dtype='>f8')
+            return np.empty((0,), dtype='>i4')
+        if val.dtype.kind == 'f':
+            dt = '>f4' if val.dtype.itemsize == 4 else '>f8'
+            return np.asarray(val, dtype=dt).ravel()
+        if val.dtype.kind == 'b':
+            return np.asarray(val, dtype='>i4').ravel()
+        if val.dtype.kind in ('i', 'u'):
+            if val.dtype.kind == 'i' and val.dtype.itemsize in (1, 2, 4):
+                return np.asarray(val, dtype=f'>i{val.dtype.itemsize}').ravel()
+            imin = int(np.min(val))
+            imax = int(np.max(val))
+            if imin >= -(1 << 31) and imax < (1 << 31):
+                return np.asarray(val, dtype='>i4').ravel()
+            return np.asarray(val, dtype='>f8').ravel()
+        return bytes(_encode_minc_bytes(str(val)))
+    if isinstance(val, (list, tuple)):
+        if len(val) == 0:
+            return b''
+        if all(isinstance(x, (str, np.str_, bytes, bytearray, np.bytes_)) for x in val):
+            encoded = [
+                bytes(_encode_minc_bytes(str(x) if isinstance(x, np.str_) else x)) for x in val
+            ]
+            return encoded[0] if len(encoded) == 1 else b'\n'.join(encoded)
+        return _encode_nc_attr(np.asarray(val))
+    return bytes(_encode_minc_bytes(str(val)))
+
+
+def _roundtrip_nc_attr(encoded: ty.Any) -> ty.Any:
+    """Compute exact normalized Python/NumPy value produced on MINC1 read-back."""
+    if isinstance(encoded, bytes):
+        return _normalize_attr_value(encoded.rstrip(b'\x00'))
+    return _normalize_attr_value(encoded)
+
+
+def _flatten_info_attrs(mapping: Mapping[str, ty.Any], prefix: str = '') -> dict[str, ty.Any]:
+    """Flatten nested info dicts into NetCDF-3 scalar/1D variable attributes."""
+    flat: dict[str, ty.Any] = {}
+    for key, val in sorted(mapping.items()):
+        name = f'{prefix}:{key}' if prefix else str(key)
+        if isinstance(val, Mapping):
+            if val:
+                flat.update(_flatten_info_attrs(val, prefix=name))
+        else:
+            flat[name] = val
+    return flat
+
+
+def _prepare_minc1_global_attrs(
+    header: Minc1Header,
+) -> tuple[dict[str, ty.Any], dict[str, ty.Any]]:
+    """Build encoded and normalized global attributes for deterministic MINC1 writes."""
+    gattrs: dict[str, ty.Any] = _deep_copy_meta(header._global_attrs)
+    gattrs.pop('class', None)
+    if not gattrs.get('ident'):
+        gattrs['ident'] = 'nibabel-minc1'
+    if not gattrs.get('minc_version'):
+        gattrs['minc_version'] = '1.0.0'
+    if 'history' not in gattrs:
+        gattrs['history'] = f'Created by NiBabel {__version__}\n'
+    encoded = {str(k): _encode_nc_attr(v) for k, v in sorted(gattrs.items())}
+    synced = {k: _roundtrip_nc_attr(v) for k, v in encoded.items()}
+    return encoded, synced
+
+
+def _prepare_minc1_info(
+    info: Mapping[str, ty.Any],
+    dim_names: tuple[str, ...],
+) -> tuple[dict[str, dict[str, ty.Any]], dict[str, dict[str, ty.Any]]]:
+    """Normalize ``header.info`` groups for MINC1 NetCDF-3 group variables."""
+    dim_set = set(dim_names)
+    encoded_info: dict[str, dict[str, ty.Any]] = {}
+    synced_info: dict[str, dict[str, ty.Any]] = {}
+    for key, val in sorted(info.items()):
+        gname = str(key)
+        if not isinstance(val, Mapping):
+            continue
+        if gname in _MINC1_RESERVED_VARS or gname in dim_set:
+            continue
+        if gname.endswith('-width') and gname[:-6] in dim_set:
+            continue
+        flat = _flatten_info_attrs(val)
+        flat.setdefault('parent', 'rootvariable')
+        flat.setdefault('varid', _MINC_STD_VARID_STR)
+        if flat.get('vartype') in (None, 'dimension____', 'dim-width____'):
+            flat['vartype'] = 'group________'
+        flat.setdefault('version', _MINC_STD_VERSION_STR)
+        enc_attrs = {str(ak): _encode_nc_attr(av) for ak, av in sorted(flat.items())}
+        encoded_info[gname] = enc_attrs
+        synced_info[gname] = {ak: _roundtrip_nc_attr(av) for ak, av in enc_attrs.items()}
+    return encoded_info, synced_info
+
+
+def _prepare_minc1_dimensions(
+    dim_names: tuple[str, ...],
+    spatial_axes: tuple[int, int, int],
+    dimensions: Mapping[str, Mapping[str, ty.Any]],
+    header: Minc1Header,
+) -> tuple[dict[str, dict[str, ty.Any]], dict[str, dict[str, ty.Any]]]:
+    """Build encoded dimension variable attrs and synced header dimension dicts."""
+    spatial_set = {dim_names[ax] for ax in spatial_axes}
+    spacetype_default = header.get_spacetype()
+    encoded_dims: dict[str, dict[str, ty.Any]] = {}
+    synced_dims: dict[str, dict[str, ty.Any]] = {}
+    for name in dim_names:
+        dim_dict = dimensions[name]
+        length = int(dim_dict['length'])
+        if name == 'vector_dimension':
+            # Per libminc, vector_dimension has NO NetCDF variable
+            synced_dims[name] = {'length': length}
+            continue
+        enc_attrs: dict[str, ty.Any] = {}
+        is_spatial = name in spatial_set
+        for ak, av in sorted(dim_dict.items()):
+            if ak in ('offsets', 'widths', 'length', 'dimorder'):
+                continue
+            if ak == 'class' and not (is_spatial and name not in _SPATIAL_DEFAULT_COS):
+                continue
+            if ak in ('step', 'start', 'width'):
+                enc_attrs[ak] = np.float64(av)
+            elif ak == 'direction_cosines':
+                enc_attrs[ak] = np.asarray(av, dtype='>f8')
+            else:
+                enc_attrs[str(ak)] = _encode_nc_attr(av)
+        if is_spatial and 'spacetype' not in enc_attrs:
+            enc_attrs['spacetype'] = _encode_nc_attr(spacetype_default)
+        enc_attrs = dict(sorted(enc_attrs.items()))
+        encoded_dims[name] = enc_attrs
+        synced_dim: dict[str, ty.Any] = {
+            ak: _roundtrip_nc_attr(av) for ak, av in enc_attrs.items()
+        }
+        if 'direction_cosines' in synced_dim and isinstance(
+            synced_dim['direction_cosines'], np.ndarray
+        ):
+            synced_dim['direction_cosines'] = np.array(
+                synced_dim['direction_cosines'], dtype=np.float64, copy=True
+            )
+        synced_dim['length'] = length
+        if dim_dict.get('spacing') == 'irregular' and 'offsets' in dim_dict:
+            synced_dim['offsets'] = np.array(dim_dict['offsets'], dtype=np.float64, copy=True)
+            if 'widths' in dim_dict:
+                synced_dim['widths'] = np.array(dim_dict['widths'], dtype=np.float64, copy=True)
+        synced_dims[name] = synced_dim
+    return encoded_dims, synced_dims
+
+
+def _reconstruct_minc1_affine(
+    dim_names: tuple[str, ...],
+    spatial_axes: tuple[int, int, int],
+    dimensions: Mapping[str, Mapping[str, ty.Any]],
+) -> np.ndarray:
+    """Compute exact 4x4 affine matching :meth:`Minc1File.get_affine`."""
+    rot_mat = np.eye(3, dtype=np.float64)
+    steps = np.zeros((3,), dtype=np.float64)
+    starts = np.zeros((3,), dtype=np.float64)
+    for i, ax in enumerate(spatial_axes):
+        dim = dimensions[dim_names[ax]]
+        cos = np.asarray(dim['direction_cosines'], dtype=np.float64)
+        rot_mat[:, i] = cos / float(np.linalg.norm(cos))
+        steps[i] = float(dim['step'])
+        starts[i] = float(dim['start'])
+    aff = np.eye(4, dtype=np.float64)
+    aff[:3, :3] = rot_mat * steps
+    aff[:3, 3] = np.dot(rot_mat, starts)
+    return aff
+
+
+def _to_nc_image_data(stored_arr: np.ndarray) -> tuple[str, bytes | None, np.ndarray]:
+    """Convert quantized native/little-endian array to big-endian NetCDF-3 representation."""
+    native_dt = stored_arr.dtype.newbyteorder('=')
+    if native_dt not in _MINC1_NC_TYPE_MAP:
+        raise HeaderDataError(f'Data dtype {stored_arr.dtype} is not supported by Minc1Header')
+    nc_typecode, signtype = _MINC1_NC_TYPE_MAP[native_dt]
+    if native_dt == np.dtype(np.uint8):
+        nc_arr = np.ascontiguousarray(stored_arr, dtype=np.uint8).view('>i1')
+    elif native_dt == np.dtype(np.int8):
+        nc_arr = np.asarray(stored_arr, dtype='>i1')
+    elif native_dt == np.dtype(np.uint16):
+        nc_arr = np.ascontiguousarray(stored_arr, dtype='>u2').view('>i2')
+    elif native_dt == np.dtype(np.int16):
+        nc_arr = np.asarray(stored_arr, dtype='>i2')
+    elif native_dt == np.dtype(np.uint32):
+        nc_arr = np.ascontiguousarray(stored_arr, dtype='>u4').view('>i4')
+    elif native_dt == np.dtype(np.int32):
+        nc_arr = np.asarray(stored_arr, dtype='>i4')
+    elif native_dt == np.dtype(np.float32):
+        nc_arr = np.asarray(stored_arr, dtype='>f4')
+    else:
+        nc_arr = np.asarray(stored_arr, dtype='>f8')
+    return nc_typecode, signtype, nc_arr
+
+
+def _choose_nc_version(
+    stored_arr: np.ndarray,
+    dimensions: Mapping[str, Mapping[str, ty.Any]],
+    scale_info: tuple[np.ndarray, tuple[str, ...], np.ndarray, tuple[str, ...]] | None,
+) -> int:
+    """Return NetCDF-3 format version (1 for CDF-1, 2 for CDF-2 64-bit offsets)."""
+    est_bytes = int(stored_arr.nbytes) + 65536
+    if scale_info is not None:
+        imin_arr, _, imax_arr, _ = scale_info
+        est_bytes += int(np.asarray(imin_arr, dtype=np.float64).nbytes)
+        est_bytes += int(np.asarray(imax_arr, dtype=np.float64).nbytes)
+    for dim_dict in dimensions.values():
+        if 'offsets' in dim_dict:
+            est_bytes += int(np.asarray(dim_dict['offsets'], dtype=np.float64).nbytes)
+        if 'widths' in dim_dict:
+            est_bytes += int(np.asarray(dim_dict['widths'], dtype=np.float64).nbytes)
+    return 2 if est_bytes > _CDF2_THRESHOLD else 1
+
+
+def _write_minc1_header_vars(
+    ncf: ty.Any,
+    dim_names: tuple[str, ...],
+    dimensions: Mapping[str, Mapping[str, ty.Any]],
+    encoded_dim_attrs: Mapping[str, Mapping[str, ty.Any]],
+    encoded_global_attrs: Mapping[str, ty.Any],
+    encoded_info: Mapping[str, Mapping[str, ty.Any]],
+) -> None:
+    """Populate NetCDF-3 global attrs, dimensions, rootvariable, info groups, and dim vars."""
+    for gk, gv in encoded_global_attrs.items():
+        ncf._attributes[gk] = gv
+
+    for name in dim_names:
+        ncf.createDimension(name, int(dimensions[name]['length']))
+
+    # Root variable listing child group variables and image
+    root_children = list(encoded_info.keys()) + ['image']
+    root_var = ncf.createVariable('rootvariable', 'i', ())
+    root_var.assignValue(0)
+    root_var._attributes['varid'] = _MINC_STD_VARID
+    root_var._attributes['vartype'] = b'group________'
+    root_var._attributes['version'] = _MINC_STD_VERSION
+    root_var._attributes['parent'] = b''
+    root_var._attributes['children'] = _encode_nc_attr('\n'.join(root_children))
+
+    # Metadata group variables (patient, study, acquisition, custom)
+    for gname, gattrs in encoded_info.items():
+        gvar = ncf.createVariable(gname, 'i', ())
+        gvar.assignValue(0)
+        for ak, av in gattrs.items():
+            gvar._attributes[ak] = av
+
+    # Dimension variables (skipping vector_dimension per libminc)
+    for name in dim_names:
+        if name == 'vector_dimension':
+            continue
+        dim_dict = dimensions[name]
+        if dim_dict.get('spacing') == 'irregular' and 'offsets' in dim_dict:
+            dvar = ncf.createVariable(name, 'd', (name,))
+            dvar[:] = np.asarray(dim_dict['offsets'], dtype='>f8')
+        else:
+            dvar = ncf.createVariable(name, 'i', ())
+            dvar.assignValue(0)
+        for ak, av in encoded_dim_attrs[name].items():
+            dvar._attributes[ak] = av
+        if dim_dict.get('spacing') == 'irregular' and 'widths' in dim_dict:
+            wvar = ncf.createVariable(f'{name}-width', 'd', (name,))
+            wvar[:] = np.asarray(dim_dict['widths'], dtype='>f8')
+            wvar._attributes['varid'] = _MINC_STD_VARID
+            wvar._attributes['vartype'] = b'dim-width____'
+            wvar._attributes['version'] = _MINC_STD_VERSION
+            wvar._attributes['spacing'] = b'irregular'
+            wvar._attributes['filtertype'] = b'square____'
+
+
+def _write_minc1_nc(
+    ncf: ty.Any,
+    stored_arr: np.ndarray,
+    dim_names: tuple[str, ...],
+    dimensions: Mapping[str, Mapping[str, ty.Any]],
+    encoded_dim_attrs: Mapping[str, Mapping[str, ty.Any]],
+    encoded_global_attrs: Mapping[str, ty.Any],
+    encoded_info: Mapping[str, Mapping[str, ty.Any]],
+    valid_range: np.ndarray,
+    scale_info: tuple[np.ndarray, tuple[str, ...], np.ndarray, tuple[str, ...]] | None,
+) -> None:
+    """Write a complete libminc-compatible MINC1 NetCDF-3 file with ``image`` last."""
+    _write_minc1_header_vars(
+        ncf,
+        dim_names,
+        dimensions,
+        encoded_dim_attrs,
+        encoded_global_attrs,
+        encoded_info,
+    )
+
+    if scale_info is not None:
+        imin_arr, imin_dims, imax_arr, imax_dims = scale_info
+        for var_name, arr_val, s_dims, fill_val in (
+            ('image-min', imin_arr, imin_dims, 0.0),
+            ('image-max', imax_arr, imax_dims, 1.0),
+        ):
+            if len(s_dims) == 0:
+                svar = ncf.createVariable(var_name, 'd', ())
+                svar.assignValue(float(np.asarray(arr_val).item()))
+            else:
+                svar = ncf.createVariable(var_name, 'd', s_dims)
+                svar[:] = np.asarray(arr_val, dtype='>f8')
+            svar._attributes['varid'] = _MINC_STD_VARID
+            svar._attributes['vartype'] = b'var_attribute'
+            svar._attributes['version'] = _MINC_STD_VERSION
+            svar._attributes['_FillValue'] = np.float64(fill_val)
+            svar._attributes['parent'] = b'image'
+
+    # Create the image variable LAST per libminc / NetCDF-3 >2 GiB convention
+    nc_typecode, signtype, nc_arr = _to_nc_image_data(stored_arr)
+    img_var = ncf.createVariable('image', nc_typecode, dim_names)
+    img_var[:] = nc_arr
+    img_var._attributes['parent'] = b'rootvariable'
+    img_var._attributes['varid'] = _MINC_STD_VARID
+    img_var._attributes['vartype'] = b'group________'
+    img_var._attributes['version'] = _MINC_STD_VERSION
+    if scale_info is not None:
+        img_var._attributes['image-min'] = b'--->image-min'
+        img_var._attributes['image-max'] = b'--->image-max'
+    img_var._attributes['complete'] = b'true_'
+    if signtype is not None:
+        img_var._attributes['signtype'] = signtype
+    img_var._attributes['valid_range'] = np.asarray(valid_range, dtype='>f8')
 
 
 def _resolve_nc_dtype(typecode: str, raw_sign: ty.Any) -> np.dtype[ty.Any]:
@@ -123,9 +523,16 @@ class Minc1File(_MincBaseFile):
         If ``True``, :meth:`close` will close ``mincfile``.
     """
 
-    def __init__(self, mincfile: ty.Any, *, _owns_file: bool = False) -> None:
+    def __init__(
+        self,
+        mincfile: ty.Any,
+        *,
+        _owns_file: bool = False,
+        _filename: str | None = None,
+    ) -> None:
         self._mincfile: ty.Any = mincfile
         self._owns_file: bool = _owns_file
+        self._filename: str | None = _filename
         self._volume_class: str = 'real___'
         self._dimensions = {}
         self._global_attrs = {}
@@ -365,6 +772,13 @@ class Minc1Header(MincHeader):
     _supported_dtypes: ty.ClassVar[frozenset[np.dtype[ty.Any]]] = _MINC1_SUPPORTED_DTYPES
 
     @classmethod
+    def _from_minc_file(klass, minc_file: _MincBaseFile) -> Self:
+        hdr = super()._from_minc_file(minc_file)
+        if hdr._dtype.names is None:
+            hdr._dtype = hdr._dtype.newbyteorder('=')
+        return hdr
+
+    @classmethod
     def may_contain_header(klass, binaryblock: bytes) -> bool:
         """Return True if ``binaryblock`` starts with a NetCDF-3 magic header."""
         return binaryblock[:4] in (b'CDF\x01', b'CDF\x02')
@@ -391,6 +805,92 @@ class Minc1Header(MincHeader):
             return klass._from_minc_file(minc_file)
         finally:
             minc_file.close()
+
+    def write_to(self, fileobj: ty.Any) -> None:
+        """Write this MINC1 header to a ``netcdf_file`` or binary stream.
+
+        Parameters
+        ----------
+        fileobj : netcdf_file or io.IOBase
+            When given an open writable ``netcdf_file``, populates global
+            attributes, dimensions, ``rootvariable``, metadata group variables,
+            and dimension variables directly.  When given a writable binary
+            file-like object, serializes a complete valid MINC1 NetCDF-3
+            container with a zero-filled placeholder image dataset matching
+            this header's shape and dtype (without closing ``fileobj``), so
+            :meth:`from_fileobj` can read it back cleanly.
+        """
+        raw_dt = self.get_data_dtype()
+        if raw_dt.names is not None or raw_dt.newbyteorder('=') not in self._supported_dtypes:
+            raise HeaderDataError(
+                f'Data dtype {raw_dt} is not supported by {self.__class__.__name__}'
+            )
+        out_dtype = raw_dt.newbyteorder('=')
+        shape = self.get_data_shape()
+        if any(s <= 0 for s in shape):
+            raise MincError(f'MINC1 requires positive dimension lengths, got shape {shape}')
+        affine = self.get_best_affine()
+        dim_names, spatial_axes, dimensions = _decompose_minc_affine(affine, shape, self)
+        encoded_global, synced_global = _prepare_minc1_global_attrs(self)
+        encoded_info, synced_info = _prepare_minc1_info(self._info, dim_names)
+        encoded_dims, synced_dims = _prepare_minc1_dimensions(
+            dim_names, spatial_axes, dimensions, self
+        )
+
+        if isinstance(fileobj, netcdf_file):
+            _write_minc1_header_vars(
+                fileobj,
+                dim_names,
+                dimensions,
+                encoded_dims,
+                encoded_global,
+                encoded_info,
+            )
+        else:
+            zeros = np.zeros(shape, dtype=out_dtype)
+            stored, valid_range, scale_info = _quantize_minc_data(
+                zeros,
+                out_dtype,
+                dim_names,
+                'real___',
+                supported_dtypes=self._supported_dtypes,
+            )
+            nc_version = _choose_nc_version(stored, dimensions, scale_info)
+            buf = io.BytesIO()
+            try:
+                with netcdf_file(
+                    _NoCloseWritableWrapper(buf), mode='w', version=nc_version
+                ) as ncf:
+                    _write_minc1_nc(
+                        ncf,
+                        stored,
+                        dim_names,
+                        dimensions,
+                        encoded_dims,
+                        encoded_global,
+                        encoded_info,
+                        valid_range,
+                        scale_info,
+                    )
+                fileobj.write(buf.getvalue())
+            finally:
+                buf.close()
+
+        # Sync in-memory header metadata with written MINC1 representation
+        self._dim_names = dim_names
+        self._spatial_axes = spatial_axes
+        self._dimensions = _deep_copy_meta(synced_dims)
+        self._global_attrs = _deep_copy_meta(synced_global)
+        self._info = _deep_copy_meta(synced_info)
+        self._labels = None
+        self._affine = _reconstruct_minc1_affine(dim_names, spatial_axes, dimensions)
+        self._dtype = out_dtype
+        self._zooms = tuple(
+            abs(float(dimensions[n]['step']))
+            if 'step' in dimensions[n]
+            else (0.0 if n == 'vector_dimension' else 1.0)
+            for n in dim_names
+        )
 
 
 @deprecate_with_version(
@@ -442,9 +942,10 @@ class _Minc1ImageMeta(type):
 class Minc1Image(_MincBaseImage, metaclass=_Minc1ImageMeta):
     """Class for MINC1 (NetCDF-3) format images.
 
-    Reads MINC1 volumes (``.mnc`` and compressed ``.mnc.gz`` / ``.mnc.bz2`` /
-    ``.mnc.zst``) into a :class:`Minc1Header` carrying full normalized MINC
-    metadata and a lazy :class:`MincImageArrayProxy` for voxel data.
+    Reads and writes MINC1 volumes (``.mnc`` and compressed ``.mnc.gz`` /
+    ``.mnc.bz2`` / ``.mnc.zst``) with zero optional dependencies into a
+    :class:`Minc1Header` carrying full normalized MINC metadata and a lazy
+    :class:`MincImageArrayProxy` for voxel data.
     """
 
     header_class: type[Minc1Header] = Minc1Header
@@ -452,6 +953,7 @@ class Minc1Image(_MincBaseImage, metaclass=_Minc1ImageMeta):
     _meta_sniff_len: int = 4
     valid_exts: tuple[str, ...] = ('.mnc',)
     files_types: tuple[tuple[str, str], ...] = (('image', '.mnc'),)
+    rw: bool = True
 
     @classmethod
     def from_file_map(
@@ -491,15 +993,16 @@ class Minc1Image(_MincBaseImage, metaclass=_Minc1ImageMeta):
                 ncf = netcdf_file(_NoCloseWrapper(holder.fileobj), mode='r', mmap=False)
                 minc_file = Minc1File(ncf, _owns_file=True)
             elif holder.filename is not None:
-                _, _, trailing = splitext_addext(holder.filename, klass._compressed_suffixes)
+                fname = os.fspath(holder.filename)
+                _, _, trailing = splitext_addext(fname, klass._compressed_suffixes)
                 is_compressed = bool(trailing)
                 if not is_compressed and holder.pos == 0 and bool(mmap):
-                    ncf = netcdf_file(os.fspath(holder.filename), mode='r', mmap=True)
-                    minc_file = Minc1File(ncf, _owns_file=True)
+                    ncf = netcdf_file(fname, mode='r', mmap=True)
+                    minc_file = Minc1File(ncf, _owns_file=True, _filename=fname)
                 else:
                     with holder.get_prepare_fileobj('rb') as fobj:
                         ncf = netcdf_file(_NoCloseWrapper(fobj), mode='r', mmap=False)
-                        minc_file = Minc1File(ncf, _owns_file=True)
+                        minc_file = Minc1File(ncf, _owns_file=True, _filename=fname)
             else:
                 # Raise standard FileHolderError
                 holder.get_prepare_fileobj('rb')
@@ -517,5 +1020,234 @@ class Minc1Image(_MincBaseImage, metaclass=_Minc1ImageMeta):
                 ncf.close()
             raise
 
+    def to_filename(self, filename: FileSpec, **kwargs: ty.Any) -> None:
+        """Write image to MINC1 file implied by ``filename``.
+
+        Leaves ``self.file_map`` unchanged if writing fails.
+        """
+        file_map = self.filespec_to_file_map(filename)
+        self.to_file_map(file_map=file_map, **kwargs)
+        self.file_map = file_map
+
+    def _holds_open_path(self, fname: str) -> bool:
+        """Return True if our dataobj proxy currently keeps ``fname`` open."""
+        dataobj: object = self._dataobj
+        if not isinstance(dataobj, MincImageArrayProxy):
+            return False
+        mfile = dataobj.minc_file
+        open_fname = getattr(mfile, '_filename', None)
+        if open_fname is None or getattr(mfile, '_mincfile', None) is None:
+            return False
+        try:
+            return os.path.exists(fname) and os.path.samefile(fname, open_fname)
+        except OSError:
+            return False
+
+    def to_file_map(  # type: ignore[override]
+        self,
+        file_map: FileMap | None = None,
+        dtype: npt.DTypeLike | None = None,
+    ) -> None:
+        """Write image to ``file_map`` or contained ``self.file_map``.
+
+        Writes a ``libminc``-compatible MINC1 NetCDF-3 file (automatically
+        selecting CDF-1 or CDF-2 64-bit offsets, placing ``image`` last) to a
+        filesystem path (including ``.gz``/``.bz2``/``.zst`` compressed
+        outputs) or binary file-like object with zero optional dependencies.
+
+        Parameters
+        ----------
+        file_map : None or mapping, optional
+            Files mapping containing an ``'image'``
+            :class:`~nibabel.fileholders.FileHolder`.  If ``None`` (default),
+            uses ``self.file_map``.
+        dtype : numpy dtype specifier or None, optional
+            Optional on-disk storage dtype override.  Does not permanently
+            modify ``self.header``'s dtype.
+        """
+        if file_map is None:
+            file_map = self.file_map
+        holder = file_map['image']
+        if holder.fileobj is None and holder.filename is None:
+            raise FileHolderError('No filename or fileobj present')
+
+        self.update_header()
+        hdr = self._header
+        assert isinstance(hdr, Minc1Header)
+
+        # Resolve and validate target storage dtype without mutating header
+        raw_dt = hdr.get_data_dtype() if dtype is None else np.dtype(dtype)
+        if raw_dt.names is not None or raw_dt.newbyteorder('=') not in hdr._supported_dtypes:
+            raise HeaderDataError(
+                f'Data dtype {raw_dt} is not supported by {hdr.__class__.__name__}'
+            )
+        out_dtype = raw_dt.newbyteorder('=')
+
+        if any(s <= 0 for s in self.shape):
+            raise MincError(f'MINC1 requires positive dimension lengths, got shape {self.shape}')
+
+        affine = self._affine if self._affine is not None else hdr.get_best_affine()
+        dim_names, spatial_axes, dimensions = _decompose_minc_affine(affine, self.shape, hdr)
+
+        # Read source voxel data BEFORE modifying/truncating any output target.
+        # Preserve raw integer voxels & slice scaling losslessly when writing
+        # from a MincImageArrayProxy with matching integer MI_CLASS_REAL dtype.
+        proxy_raw: (
+            tuple[
+                np.ndarray,
+                np.ndarray,
+                tuple[np.ndarray, tuple[str, ...], np.ndarray, tuple[str, ...]] | None,
+            ]
+            | None
+        ) = None
+        data_for_write: ty.Any = None
+        dataobj: object = self._dataobj
+        if (
+            np.issubdtype(out_dtype, np.integer)
+            and isinstance(dataobj, MincImageArrayProxy)
+            and dataobj._shape == dataobj._orig_shape
+            and dataobj.dtype.names is None
+            and dataobj.dtype.newbyteorder('=') == out_dtype
+            and getattr(dataobj.minc_file, '_volume_class', 'real___') == 'real___'
+            and tuple(getattr(dataobj.minc_file, '_dim_names', ())) == dim_names
+        ):
+            mfile = dataobj.minc_file
+            validated_proxy = _validate_proxy_raw_scale(
+                mfile._get_valid_range(),
+                mfile._get_scale_info(),
+                self.shape,
+                dim_names,
+                out_dtype,
+            )
+            if validated_proxy is not None:
+                valid_vr, valid_scale = validated_proxy
+                raw_unscaled = dataobj.get_unscaled()
+                proxy_raw = (raw_unscaled, valid_vr, valid_scale)
+                data_for_write = raw_unscaled
+        if proxy_raw is None:
+            data_for_write = np.asanyarray(self._dataobj)
+
+        stored, valid_range, scale_info = _quantize_minc_data(
+            data_for_write,
+            out_dtype,
+            dim_names,
+            'real___',
+            supported_dtypes=hdr._supported_dtypes,
+            proxy_raw=proxy_raw,
+        )
+        encoded_global, synced_global = _prepare_minc1_global_attrs(hdr)
+        encoded_info, synced_info = _prepare_minc1_info(hdr._info, dim_names)
+        encoded_dims, synced_dims = _prepare_minc1_dimensions(
+            dim_names, spatial_axes, dimensions, hdr
+        )
+        nc_version = _choose_nc_version(stored, dimensions, scale_info)
+
+        def _dump_to_nc(ncf: ty.Any) -> None:
+            _write_minc1_nc(
+                ncf,
+                stored,
+                dim_names,
+                dimensions,
+                encoded_dims,
+                encoded_global,
+                encoded_info,
+                valid_range,
+                scale_info,
+            )
+
+        if holder.fileobj is not None:
+            fobj = holder.fileobj
+            buf = io.BytesIO()
+            try:
+                with netcdf_file(
+                    _NoCloseWritableWrapper(buf), mode='w', version=nc_version
+                ) as ncf:
+                    _dump_to_nc(ncf)
+                payload = buf.getvalue()
+            finally:
+                buf.close()
+            if getattr(fobj, 'seekable', lambda: False)():
+                fobj.seek(holder.pos)
+            fobj.write(payload)
+            if holder.pos == 0 and hasattr(fobj, 'truncate'):
+                try:
+                    fobj.truncate()
+                except (OSError, io.UnsupportedOperation):
+                    pass
+        else:
+            assert holder.filename is not None
+            fname = os.fspath(holder.filename)
+            _, _, trailing = splitext_addext(fname, self._compressed_suffixes)
+            is_compressed = bool(trailing)
+            if is_compressed or holder.pos != 0:
+                buf = io.BytesIO()
+                try:
+                    with netcdf_file(
+                        _NoCloseWritableWrapper(buf), mode='w', version=nc_version
+                    ) as ncf:
+                        _dump_to_nc(ncf)
+                    payload = buf.getvalue()
+                finally:
+                    buf.close()
+                with ImageOpener(fname, 'wb') as out_f:
+                    if holder.pos != 0:
+                        out_f.seek(holder.pos)
+                    out_f.write(payload)
+            elif self._holds_open_path(fname):
+                # Write atomically to a sibling temp file when overwriting an open/mmapped path
+                parent_dir = os.path.dirname(os.path.abspath(fname)) or '.'
+                fd, tmp_name = tempfile.mkstemp(dir=parent_dir, suffix='.mnc.tmp')
+                try:
+                    with (
+                        os.fdopen(fd, 'w+b') as tmp_f,
+                        netcdf_file(
+                            _NoCloseWritableWrapper(tmp_f), mode='w', version=nc_version
+                        ) as ncf,
+                    ):
+                        _dump_to_nc(ncf)
+                    # Close the open netcdf_file / mmap handle before replacing
+                    # the target path (Windows MoveFileExW rejects replacing
+                    # open or memory-mapped files).
+                    ty.cast('MincImageArrayProxy', self._dataobj).minc_file.close()
+                    os.replace(tmp_name, fname)
+                except Exception:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                    raise
+            else:
+                with (
+                    open(fname, 'w+b') as bin_f,
+                    netcdf_file(
+                        _NoCloseWritableWrapper(bin_f), mode='w', version=nc_version
+                    ) as ncf,
+                ):
+                    _dump_to_nc(ncf)
+
+        # Sync in-memory header with written metadata when no temporary dtype override
+        if dtype is None:
+            synced_zooms = tuple(
+                abs(float(dimensions[n]['step']))
+                if 'step' in dimensions[n]
+                else (0.0 if n == 'vector_dimension' else 1.0)
+                for n in dim_names
+            )
+            synced_affine = _reconstruct_minc1_affine(dim_names, spatial_axes, dimensions)
+            self._header = self.header_class._from_raw_fields(
+                data_dtype=out_dtype,
+                shape=self.shape,
+                zooms=synced_zooms,
+                affine=synced_affine,
+                dim_names=dim_names,
+                spatial_axes=spatial_axes,
+                dimensions=synced_dims,
+                global_attrs=synced_global,
+                info=synced_info,
+                labels=None,
+            )
+        self.file_map = file_map
+
 
 load = Minc1Image.from_filename
+save = Minc1Image.instance_to_filename
