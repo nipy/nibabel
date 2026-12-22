@@ -389,6 +389,27 @@ def test_smooth_image(caplog):
 
 
 @needs_scipy
+def test_smooth_image_time_axis():
+    # Translating the spatial origin must not change smoothing along time.
+    data = np.zeros((2, 2, 2, 9))
+    data[..., 4] = 1
+    affine = np.eye(4)
+    affine[0, 3] = 100
+    img = Nifti1Image(data, affine)
+    expected = spnd.gaussian_filter1d(data, fwhm2sigma(2), axis=3, mode='nearest')
+    assert_almost_equal(smooth_image(img, [0, 0, 0, 2]).dataobj, expected)
+
+
+@needs_scipy
+def test_smooth_image_5d():
+    # Scalar widths should leave both non-spatial axes untouched.
+    data = np.zeros((2, 2, 2, 5, 3))
+    data[..., 2, 1] = 1
+    img = Nifti1Image(data, np.eye(4))
+    assert_almost_equal(smooth_image(img, 2).dataobj, data)
+
+
+@needs_scipy
 @pytest.mark.thread_unsafe
 def test_spatial_axes_check(caplog):
     for fname in MINC_3DS + OTHER_IMGS:
