@@ -1185,12 +1185,17 @@ def test_minc2_to_filename_no_mutation_and_kwarg_validation(tmp_path):
 @needs_h5py
 def test_minc2_validation_and_helpers(tmp_path):
     """Cover Hdf5Bunch, missing image group, compound dtype fallback, and closed-file paths."""
-    # Missing /minc-2.0/image/0/image dataset raises MincError
+    # Missing /minc-2.0/image group and missing /minc-2.0/image/0/image dataset raise MincError
     no_img = tmp_path / 'no_image.mnc'
     with h5py.File(no_img, 'w') as h5:
         h5.create_group('minc-2.0')
-    with pytest.raises(MincError, match=r'/minc-2\.0/image/0/image'):
+    with pytest.raises(MincError, match=r'/minc-2\.0/image'):
         Minc2Image.from_filename(no_img)
+    no_img_ds = tmp_path / 'no_image_ds.mnc'
+    with h5py.File(no_img_ds, 'w') as h5:
+        h5.create_group('minc-2.0/image/0')
+    with pytest.raises(MincError, match='Resolution level 0 not available'):
+        Minc2Image.from_filename(no_img_ds)
 
     # _resolve_data_dtype fallback for non-float / non-32-64-bit ('real', 'imag') compounds
     int_cplx = np.dtype([('real', '<i2'), ('imag', '<i2')])
@@ -2142,7 +2147,7 @@ def _assert_libminc_hdf5_compliant(
 def test_minc2_rw_flag_and_lazy_import():
     """Minc2Image.rw reflects h5py availability without eagerly importing h5py."""
     assert Minc2Image.rw is have_h5py
-    assert Minc1Image.rw is False
+    assert Minc1Image.rw is True
     res = subprocess.run(
         [
             sys.executable,
@@ -3248,3 +3253,597 @@ def test_minc2_to_file_map_io_edge_cases(tmp_path, monkeypatch):
         assert not list(tmp_path.glob('*.mnc.tmp'))
     finally:
         open_img2.dataobj.minc_file.close()
+
+
+# ---------------------------------------------------------------------------
+# PR 4 tests: MINC2 multi-resolution pyramids (FIO-12)
+# ---------------------------------------------------------------------------
+
+
+def _make_minc2_pyramid(
+    path,
+    levels,
+    *,
+    dims=('zspace', 'yspace', 'xspace'),
+    dim_attrs=None,
+    empty_levels=(3,),
+    extra_non_level_groups=('extra', '01'),
+    global_attrs=None,
+    info_groups=None,
+):
+    """Create a synthetic MINC2 HDF5 file with multiple pyramid resolution levels.
+
+    ``levels`` maps integer resolution ``k`` to a dict with keys:
+    ``data``, optional ``dimorder`` (default ``_OMIT`` -> set from ``dims``;
+    ``None`` -> omit attribute), ``valid_range``, ``complete``, ``image_min``,
+    ``image_max``, ``imin_dimorder``, ``imax_dimorder``.
+    """
+    dim_attrs = dim_attrs or {}
+    global_attrs = global_attrs or {}
+    info_groups = info_groups or {}
+    lvl0_shape = np.asarray(levels[0]['data']).shape
+
+    with h5py.File(path, 'w') as h5:
+        root = h5.create_group('minc-2.0')
+        root.attrs['class'] = np.bytes_(b'real___')
+        for gk, gv in global_attrs.items():
+            root.attrs[gk] = gv
+        info_grp = root.create_group('info')
+        _populate_h5_info(info_grp, info_groups)
+
+        dims_grp = root.create_group('dimensions')
+        for name, length in zip(dims, lvl0_shape):
+            dset = dims_grp.create_dataset(name, data=np.float64(0.0))
+            attrs = dict(
+                length=np.uint32(length),
+                spacing=np.bytes_(b'regular__'),
+                step=np.float64(1.0),
+                start=np.float64(0.0),
+            )
+            attrs.update(dim_attrs.get(name, {}))
+            for k, v in attrs.items():
+                if v is not _OMIT:
+                    dset.attrs[k] = v
+
+        img_root = root.create_group('image')
+        for lvl, spec in levels.items():
+            arr = np.asarray(spec['data'])
+            assert arr.ndim == len(dims)
+            grp = img_root.create_group(str(lvl))
+            ds = grp.create_dataset('image', data=arr)
+
+            dord = spec.get('dimorder', _OMIT)
+            if dord is _OMIT:
+                ds.attrs['dimorder'] = np.bytes_(','.join(dims).encode('ascii'))
+            elif dord is not None:
+                ds.attrs['dimorder'] = dord
+
+            vr = spec.get('valid_range', _OMIT)
+            if vr is not _OMIT:
+                ds.attrs['valid_range'] = vr
+
+            comp = spec.get('complete', np.bytes_(b'true_'))
+            if comp is not _OMIT:
+                ds.attrs['complete'] = comp
+
+            for var_name, val_key, dord_key in (
+                ('image-min', 'image_min', 'imin_dimorder'),
+                ('image-max', 'image_max', 'imax_dimorder'),
+            ):
+                val = spec.get(val_key, _OMIT)
+                if val is _OMIT or val is None:
+                    continue
+                sds = grp.create_dataset(var_name, data=val)
+                sdord = spec.get(dord_key, _OMIT)
+                if sdord not in (_OMIT, None):
+                    sds.attrs['dimorder'] = sdord
+
+        for empty_lvl in empty_levels:
+            img_root.create_group(str(empty_lvl))
+        for gname in extra_non_level_groups:
+            img_root.create_group(gname)
+
+    return path
+
+
+@needs_h5py
+def test_minc2_pyramid_discovery_geometry_and_header(tmp_path):
+    """FIO-12: pyramid discovery skips empty groups, scales zooms/affines & preserves header."""
+    # Odd yspace length (15 -> 7 -> 3) verifies exact libminc floor-division stride 2**r
+    rng = np.random.default_rng(123)
+    d0 = rng.integers(0, 200, size=(16, 15, 12), dtype=np.uint8)
+    d1 = rng.integers(0, 200, size=(8, 7, 6), dtype=np.uint8)
+    d2 = rng.integers(0, 200, size=(4, 3, 3), dtype=np.uint8)
+
+    # Oblique + negative-step spatial geometry
+    theta = 0.4
+    c_t, s_t = np.cos(theta), np.sin(theta)
+    dim_attrs = {
+        'zspace': {
+            'step': np.float64(-2.0),
+            'start': np.float64(10.0),
+            'direction_cosines': np.array([0.0, 0.0, 1.0], dtype=np.float64),
+            'width': np.float64(2.0),
+        },
+        'yspace': {
+            'step': np.float64(3.0),
+            'start': np.float64(-15.0),
+            'direction_cosines': np.array([-s_t, c_t, 0.0], dtype=np.float64),
+            'width': np.float64(3.0),
+        },
+        'xspace': {
+            'step': np.float64(1.5),
+            'start': np.float64(-6.0),
+            'direction_cosines': np.array([c_t, s_t, 0.0], dtype=np.float64),
+            'width': np.float64(1.5),
+        },
+    }
+    vr = np.array([0.0, 200.0], dtype=np.float64)
+    path = _make_minc2_pyramid(
+        tmp_path / 'pyramid_3d.mnc',
+        levels={
+            0: {'data': d0, 'valid_range': vr, 'image_min': 0.0, 'image_max': 200.0},
+            1: {'data': d1, 'valid_range': vr, 'image_min': 10.0, 'image_max': 210.0},
+            2: {'data': d2, 'valid_range': vr, 'image_min': -5.0, 'image_max': 195.0},
+        },
+        dim_attrs=dim_attrs,
+        empty_levels=(3,),
+    )
+
+    # Default load -> resolution 0, empty level 3 skipped
+    img0 = Minc2Image.from_filename(path)
+    assert img0.header.available_resolutions == (0, 1, 2)
+    assert img0.header.resolution == 0
+    assert img0.shape == (16, 15, 12)
+    assert_allclose(img0.header.get_zooms(), (2.0, 3.0, 1.5), rtol=1e-12)
+    assert_allclose(img0.get_fdata(), d0.astype(np.float64), rtol=1e-12)
+    assert 'resolution' in str(img0.header)
+    assert 'available_resolutions=(0, 1, 2)' in repr(img0.header)
+
+    # Resolution 1 & 2 via from_filename and top-level load()
+    expected_specs = [
+        (1, d1, d1.astype(np.float64) + 10.0),
+        (2, d2, d2.astype(np.float64) - 5.0),
+    ]
+    aff0 = img0.affine
+    for res_lvl, raw_arr, exp_data in expected_specs:
+        factor = float(1 << res_lvl)
+        for loader in (Minc2Image.from_filename, load):
+            img_r = loader(path, resolution=res_lvl)
+            assert isinstance(img_r, Minc2Image)
+            assert img_r.shape == raw_arr.shape
+            assert img_r.header.available_resolutions == (0, 1, 2)
+            assert img_r.header.resolution == res_lvl
+            assert_allclose(
+                img_r.header.get_zooms(),
+                (2.0 * factor, 3.0 * factor, 1.5 * factor),
+                rtol=1e-12,
+            )
+            assert img_r.header.dimensions['zspace']['length'] == raw_arr.shape[0]
+            assert img_r.header.dimensions['yspace']['length'] == raw_arr.shape[1]
+            assert img_r.header.dimensions['xspace']['length'] == raw_arr.shape[2]
+            assert_allclose(img_r.header.dimensions['zspace']['width'], 2.0 * factor, rtol=1e-12)
+            # Verify voxel-center world coordinate identity for oblique + negative steps
+            for ijk in ((0, 0, 0), (1, 2, 1), tuple(s - 1 for s in raw_arr.shape)):
+                w_thumb = img_r.affine @ np.array([*ijk, 1.0])
+                full_center = [factor * idx + 0.5 * (factor - 1.0) for idx in ijk]
+                w_full = aff0 @ np.array([*full_center, 1.0])
+                assert_allclose(w_thumb, w_full, rtol=1e-12, atol=1e-12)
+            assert_allclose(img_r.get_fdata(), exp_data, rtol=1e-12)
+
+            # Header copy, equality, and str/repr
+            hdr_copy = img_r.header.copy()
+            assert hdr_copy == img_r.header
+            assert hdr_copy.resolution == res_lvl
+            assert hdr_copy.available_resolutions == (0, 1, 2)
+            assert img_r.header != img0.header
+            assert f'resolution      : {res_lvl}' in str(img_r.header)
+            assert f'resolution={res_lvl}' in repr(img_r.header)
+
+    # Writing a loaded thumbnail resets synced header to single-level (0,) and preserves values
+    img1 = Minc2Image.from_filename(path, resolution=1)
+    saved_thumb = tmp_path / 'saved_thumb_r1.mnc'
+    img1.to_filename(saved_thumb)
+    assert img1.header.available_resolutions == (0,)
+    assert img1.header.resolution == 0
+    rt_saved = Minc2Image.from_filename(saved_thumb)
+    assert rt_saved.header.available_resolutions == (0,)
+    assert rt_saved.header.resolution == 0
+    assert rt_saved.shape == d1.shape
+    assert_allclose(rt_saved.affine, img1.affine, rtol=1e-12, atol=1e-12)
+    assert_allclose(rt_saved.get_fdata(), d1.astype(np.float64) + 10.0, rtol=1e-12)
+
+    # 4D pyramid where non-spatial 'time' axis is NOT downsampled (factor=1.0)
+    d4_0 = np.arange(3 * 8 * 6 * 4, dtype=np.float32).reshape((3, 8, 6, 4))
+    d4_1 = np.arange(3 * 4 * 3 * 2, dtype=np.float32).reshape((3, 4, 3, 2)) * 2.0
+    p4d = _make_minc2_pyramid(
+        tmp_path / 'pyramid_4d.mnc',
+        levels={
+            0: {'data': d4_0, 'image_min': 0.0, 'image_max': 1.0},
+            1: {'data': d4_1, 'image_min': 0.0, 'image_max': 1.0},
+        },
+        dims=('time', 'zspace', 'yspace', 'xspace'),
+        dim_attrs={
+            'time': {'step': np.float64(2.5), 'start': np.float64(0.0)},
+            'zspace': {'step': np.float64(2.0), 'start': np.float64(-4.0)},
+            'yspace': {'step': np.float64(1.5), 'start': np.float64(-3.0)},
+            'xspace': {'step': np.float64(1.0), 'start': np.float64(-2.0)},
+        },
+        empty_levels=(),
+    )
+    img4_r1 = Minc2Image.from_filename(p4d, resolution=1)
+    assert img4_r1.shape == (3, 4, 3, 2)
+    assert img4_r1.header.get_zooms() == (2.5, 4.0, 3.0, 2.0)
+    assert_array_equal(img4_r1.get_fdata(), d4_1.astype(np.float64))
+
+
+@needs_h5py
+def test_minc2_pyramid_thumbnail_level0_attribute_fallbacks(tmp_path):
+    """Thumbnails omitting dimorder/valid_range/complete & image-min/max load via level-0."""
+    d0 = np.arange(8 * 8 * 8, dtype=np.uint8).reshape((8, 8, 8)) % 200
+    d1 = np.arange(4 * 4 * 4, dtype=np.uint8).reshape((4, 4, 4)) * 3
+    d2 = np.arange(2 * 2 * 2, dtype=np.uint8).reshape((2, 2, 2)) * 25
+
+    imin1 = np.array([0.0, 10.0, 20.0, 30.0], dtype=np.float64)
+    imax1 = imin1 + 200.0
+
+    path = _make_minc2_pyramid(
+        tmp_path / 'pyramid_fallbacks.mnc',
+        levels={
+            0: {
+                'data': d0,
+                'valid_range': np.array([0.0, 200.0], dtype=np.float64),
+                'image_min': 0.0,
+                'image_max': 200.0,
+            },
+            # Level 1: omits dimorder, valid_range, complete on image; 1D image-min/max w/o dimorder
+            1: {
+                'data': d1,
+                'dimorder': None,
+                'valid_range': _OMIT,
+                'complete': _OMIT,
+                'image_min': imin1,
+                'image_max': imax1,
+                'imin_dimorder': None,
+                'imax_dimorder': None,
+            },
+            # Level 2: omits dimorder, valid_range, complete AND omits image-min/image-max
+            2: {
+                'data': d2,
+                'dimorder': None,
+                'valid_range': _OMIT,
+                'complete': _OMIT,
+                'image_min': None,
+                'image_max': None,
+            },
+        },
+        empty_levels=(3,),
+    )
+
+    img1 = Minc2Image.from_filename(path, resolution=1)
+    assert img1.header.available_resolutions == (0, 1, 2)
+    assert img1.header.resolution == 1
+    assert img1.header.dim_names == ('zspace', 'yspace', 'xspace')
+    exp1 = d1.astype(np.float64) + imin1[:, None, None]
+    assert_allclose(img1.get_fdata(), exp1, rtol=1e-12)
+    assert_allclose(img1.dataobj[2, :, 1:3], exp1[2, :, 1:3], rtol=1e-12)
+
+    img2 = Minc2Image.from_filename(path, resolution=2)
+    assert img2.header.resolution == 2
+    assert img2.header.dim_names == ('zspace', 'yspace', 'xspace')
+    # Inherits valid_range=[0, 200] from level 0 and defaults missing image-min/max to [0, 1]
+    exp2 = d2.astype(np.float64) / 200.0
+    assert_allclose(img2.get_fdata(), exp2, rtol=1e-12)
+
+
+@needs_h5py
+@pytest.mark.parametrize('keep_file_open', [False, True])
+def test_minc2_pyramid_lifecycle_slicing_and_pickle(tmp_path, keep_file_open):
+    """keep_file_open=False/True, slicing, and pickle round-trips preserve resolution."""
+    d0 = np.arange(8 * 8 * 8, dtype=np.float32).reshape((8, 8, 8))
+    d1 = np.arange(4 * 4 * 4, dtype=np.float32).reshape((4, 4, 4)) * 10.0 + 1.5
+    d2 = np.arange(2 * 2 * 2, dtype=np.float32).reshape((2, 2, 2)) * 100.0 - 2.25
+    path = _make_minc2_pyramid(
+        tmp_path / f'pyramid_kfo_{keep_file_open}.mnc',
+        levels={
+            0: {'data': d0, 'image_min': 0.0, 'image_max': 1.0},
+            1: {'data': d1, 'image_min': 0.0, 'image_max': 1.0},
+            2: {'data': d2, 'image_min': 0.0, 'image_max': 1.0},
+        },
+        empty_levels=(3,),
+    )
+
+    for res_lvl, exp in ((1, d1.astype(np.float64)), (2, d2.astype(np.float64))):
+        img = Minc2Image.from_filename(path, keep_file_open=keep_file_open, resolution=res_lvl)
+        try:
+            assert img.header.resolution == res_lvl
+            assert img.header.available_resolutions == (0, 1, 2)
+            assert img.dataobj.minc_file.resolution == res_lvl
+            assert_array_equal(img.dataobj[:, ::-1, :], exp[:, ::-1, :])
+            assert_array_equal(img.dataobj[0, 1, 0], exp[0, 1, 0])
+            assert_array_equal(img.get_fdata(), exp)
+
+            # Pickle both full image and standalone proxy
+            rt_img = pickle.loads(pickle.dumps(img))
+            rt_prox = pickle.loads(pickle.dumps(img.dataobj))
+            try:
+                assert rt_img.header.resolution == res_lvl
+                assert rt_img.header.available_resolutions == (0, 1, 2)
+                assert rt_img.dataobj.minc_file.resolution == res_lvl
+                assert rt_prox.minc_file.resolution == res_lvl
+                assert_allclose(rt_img.affine, img.affine, rtol=1e-12)
+                assert_array_equal(rt_img.dataobj[::-1, :, ::-1], exp[::-1, :, ::-1])
+                assert_array_equal(rt_img.get_fdata(), exp)
+                assert_array_equal(np.asarray(rt_prox), exp)
+            finally:
+                rt_img.dataobj.minc_file.close()
+                rt_prox.minc_file.close()
+        finally:
+            img.dataobj.minc_file.close()
+
+
+@needs_h5py
+def test_minc2_pyramid_bytes_stream_filemap_and_compressed(tmp_path):
+    """from_bytes, from_stream, from_file_map, Header.from_fileobj, and .mnc.gz support resolution."""
+    d0 = np.arange(8 * 6 * 4, dtype=np.float32).reshape((8, 6, 4))
+    d1 = np.arange(4 * 3 * 2, dtype=np.float32).reshape((4, 3, 2)) + 50.0
+    d2 = np.arange(2 * 1 * 1, dtype=np.float32).reshape((2, 1, 1)) + 500.0
+    path = _make_minc2_pyramid(
+        tmp_path / 'pyramid_io.mnc',
+        levels={
+            0: {'data': d0, 'image_min': 0.0, 'image_max': 1.0},
+            1: {'data': d1, 'image_min': 0.0, 'image_max': 1.0},
+            2: {'data': d2, 'image_min': 0.0, 'image_max': 1.0},
+        },
+        empty_levels=(3,),
+    )
+    ref1 = Minc2Image.from_filename(path, resolution=1)
+    raw = Path(path).read_bytes()
+
+    # from_bytes
+    img_b = Minc2Image.from_bytes(raw, resolution=1)
+    assert img_b.header == ref1.header
+    assert img_b.header.resolution == 1
+    assert_array_equal(img_b.get_fdata(), d1.astype(np.float64))
+
+    # from_stream (caller BytesIO stays open)
+    bio = BytesIO(raw)
+    img_s = Minc2Image.from_stream(bio, resolution=1)
+    assert img_s.header == ref1.header
+    assert_array_equal(img_s.get_fdata(), d1.astype(np.float64))
+    del img_s
+    gc.collect()
+    assert not bio.closed
+
+    # from_file_map (filename and fileobj)
+    fmap = Minc2Image.filespec_to_file_map(path)
+    img_fm = Minc2Image.from_file_map(fmap, resolution=1)
+    assert img_fm.header == ref1.header
+    assert_array_equal(img_fm.get_fdata(), d1.astype(np.float64))
+
+    bio_fm = BytesIO(raw)
+    img_fm_bio = Minc2Image.from_file_map({'image': FileHolder(fileobj=bio_fm)}, resolution=2)
+    assert img_fm_bio.header.resolution == 2
+    assert_array_equal(img_fm_bio.get_fdata(), d2.astype(np.float64))
+    del img_fm_bio
+    gc.collect()
+    assert not bio_fm.closed
+
+    # Minc2Header.from_fileobj
+    bio_hdr = BytesIO(raw)
+    hdr1 = Minc2Header.from_fileobj(bio_hdr, resolution=1)
+    assert hdr1 == ref1.header
+    assert not bio_hdr.closed
+
+    # Compressed .mnc.gz
+    gz_path = tmp_path / 'pyramid_io.mnc.gz'
+    with gzip.open(gz_path, 'wb') as fobj:
+        fobj.write(raw)
+    img_gz = load(gz_path, resolution=1)
+    assert isinstance(img_gz, Minc2Image)
+    assert img_gz.header == ref1.header
+    assert_array_equal(img_gz.get_fdata(), d1.astype(np.float64))
+    img_gz.dataobj.minc_file.close()
+
+
+@needs_h5py
+@pytest.mark.thread_unsafe
+def test_minc2_pyramid_invalid_resolution_errors_and_no_fd_leak(tmp_path):
+    """Invalid resolution raises MincError without leaking OS file descriptors."""
+    d0 = np.arange(8 * 6 * 4, dtype=np.uint8).reshape((8, 6, 4))
+    d1 = np.arange(4 * 3 * 2, dtype=np.uint8).reshape((4, 3, 2))
+    path = _make_minc2_pyramid(
+        tmp_path / 'pyramid_invalid.mnc',
+        levels={
+            0: {'data': d0, 'image_min': 0.0, 'image_max': 255.0},
+            1: {'data': d1, 'image_min': 0.0, 'image_max': 255.0},
+        },
+        empty_levels=(3,),
+    )
+    raw = Path(path).read_bytes()
+    fmap = Minc2Image.filespec_to_file_map(path)
+
+    check_fds = os.path.isdir('/proc/self/fd')
+    gc.collect()
+    fds_before = len(os.listdir('/proc/self/fd')) if check_fds else None
+
+    for bad_res in (3, 99, -1, True, False, 1.5, '1'):
+        with pytest.raises(MincError):
+            Minc2Image.from_filename(path, resolution=bad_res)
+        with pytest.raises(MincError):
+            Minc2Image.from_filename(path, keep_file_open=True, resolution=bad_res)
+        with pytest.raises(MincError):
+            load(path, resolution=bad_res)
+        with pytest.raises(MincError):
+            Minc2Image.from_file_map(fmap, resolution=bad_res)
+        with pytest.raises(MincError):
+            Minc2Image.from_bytes(raw, resolution=bad_res)
+        bio = BytesIO(raw)
+        with pytest.raises(MincError):
+            Minc2Image.from_stream(bio, resolution=bad_res)
+        assert not bio.closed
+        bio_h = BytesIO(raw)
+        with pytest.raises(MincError):
+            Minc2Header.from_fileobj(bio_h, resolution=bad_res)
+        assert not bio_h.closed
+
+    gc.collect()
+    if check_fds:
+        assert len(os.listdir('/proc/self/fd')) == fds_before
+
+    # Caller-supplied h5py.File must stay open when Minc2File rejects invalid resolution
+    with h5py.File(path, 'r') as h5f:
+        for bad_res in (3, 99, -1, True):
+            with pytest.raises(MincError):
+                Minc2File(h5f, resolution=bad_res)
+            assert bool(h5f.id.valid)
+
+
+@needs_h5py
+def test_minc2_pyramid_helper_and_irregular_edge_cases(tmp_path):
+    """Cover pyramid helper edge cases, enum inheritance, vector_dim, and irregular downsampling."""
+    with pytest.raises(MincError, match='available_resolutions'):
+        minc2._normalize_available_resolutions('01')
+    with pytest.raises(MincError, match='must not be empty'):
+        minc2._normalize_available_resolutions([])
+
+    assert minc2._compute_thumbnail_scale_factor(None, 4, 2) == 4.0
+    assert minc2._compute_thumbnail_scale_factor(8, 0, 1) == 1.0
+    assert minc2._compute_thumbnail_scale_factor(10, 3, 1) == pytest.approx(10.0 / 3.0)
+
+    # Leading-zero key '01' and group-named 'image' under resolution '1' are skipped
+    p_disc = tmp_path / 'disc_edges.mnc'
+    with h5py.File(p_disc, 'w') as h5:
+        img_root = h5.create_group('minc-2.0/image')
+        img_root.create_group('0').create_dataset(
+            'image', data=np.zeros((2, 2, 2), dtype=np.uint8)
+        )
+        img_root.create_group('01').create_dataset(
+            'image', data=np.zeros((2, 2, 2), dtype=np.uint8)
+        )
+        img_root.create_group('1/image')  # group, not dataset
+        assert minc2._discover_available_resolutions(img_root) == (0,)
+
+    # Label enum inherited from level 0 when thumbnail uses plain uint8 dtype
+    p_lbl = tmp_path / 'pyr_label_inherit.mnc'
+    enum_dt = h5py.enum_dtype({'bg': 0, 'gm': 1}, basetype=np.uint8)
+    with h5py.File(p_lbl, 'w') as h5:
+        root = h5.create_group('minc-2.0')
+        root.attrs['class'] = np.bytes_(b'label__')
+        root.create_group('info')
+        dgrp = root.create_group('dimensions')
+        for name, length in (('zspace', 4), ('yspace', 4), ('xspace', 4)):
+            ds = dgrp.create_dataset(name, data=np.float64(0.0))
+            ds.attrs['length'] = np.uint32(length)
+            ds.attrs['spacing'] = np.bytes_(b'regular__')
+            ds.attrs['step'] = np.float64(1.0)
+            ds.attrs['start'] = np.float64(0.0)
+            ds.attrs['width'] = np.float64(1.0)
+        ig = root.create_group('image')
+        d0 = ig.create_group('0').create_dataset(
+            'image', data=np.zeros((4, 4, 4), dtype=np.uint8), dtype=enum_dt
+        )
+        d0.attrs['dimorder'] = np.bytes_(b'zspace,yspace,xspace')
+        d1 = ig.create_group('1').create_dataset('image', data=np.zeros((2, 2, 2), dtype=np.uint8))
+        d1.attrs['dimorder'] = np.bytes_(b'zspace,yspace,xspace')
+    img_lbl1 = Minc2Image.from_filename(p_lbl, resolution=1)
+    assert img_lbl1.header.labels == {0: 'bg', 1: 'gm'}
+    assert img_lbl1.header.dimensions['zspace']['width'] == 2.0
+
+    # Irregular non-spatial dim (with/without matching widths, and non-pow2 fallback) + vector_dimension
+    p_irreg = tmp_path / 'pyr_irreg.mnc'
+    with h5py.File(p_irreg, 'w') as h5:
+        root = h5.create_group('minc-2.0')
+        root.attrs['class'] = np.bytes_(b'real___')
+        root.create_group('info')
+        dgrp = root.create_group('dimensions')
+        dt_ds = dgrp.create_dataset('time', data=np.array([0.0, 2.0, 4.0, 6.0], dtype=np.float64))
+        dt_ds.attrs['length'] = np.uint32(4)
+        dt_ds.attrs['spacing'] = np.bytes_(b'irregular')
+        dt_ds.attrs['step'] = np.float64(2.0)
+        dt_ds.attrs['start'] = np.float64(0.0)
+        dgrp.create_dataset('time-width', data=np.array([1.0, 1.0, 1.0, 1.0], dtype=np.float64))
+        for name in ('zspace', 'yspace', 'xspace'):
+            ds = dgrp.create_dataset(name, data=np.float64(0.0))
+            ds.attrs['length'] = np.uint32(4)
+            ds.attrs['spacing'] = np.bytes_(b'regular__')
+            ds.attrs['step'] = np.float64(1.0)
+            ds.attrs['start'] = np.float64(0.0)
+        vds = dgrp.create_dataset('vector_dimension', data=np.float64(0.0))
+        vds.attrs['length'] = np.uint32(4)
+        ig = root.create_group('image')
+        d0 = ig.create_group('0').create_dataset(
+            'image', data=np.zeros((4, 4, 4, 4, 4), dtype=np.float32)
+        )
+        d0.attrs['dimorder'] = np.bytes_(b'time,zspace,yspace,xspace,vector_dimension')
+        # Level 1: pow2 time (4 -> 2) with widths + downsampled vector_dimension (skipped)
+        d1 = ig.create_group('1').create_dataset(
+            'image', data=np.zeros((2, 2, 2, 2, 2), dtype=np.float32)
+        )
+        d1.attrs['dimorder'] = np.bytes_(b'time,zspace,yspace,xspace,vector_dimension')
+        # Level 2: non-pow2 time (4 -> 3) strips offsets & widths cleanly
+        d2 = ig.create_group('2').create_dataset(
+            'image', data=np.zeros((3, 1, 1, 1, 4), dtype=np.float32)
+        )
+        d2.attrs['dimorder'] = np.bytes_(b'time,zspace,yspace,xspace,vector_dimension')
+
+    img_ir1 = Minc2Image.from_filename(p_irreg, resolution=1)
+    assert_allclose(img_ir1.header.dimensions['time']['offsets'], [1.0, 5.0])
+    assert_allclose(img_ir1.header.dimensions['time']['widths'], [2.0, 2.0])
+    img_ir2 = Minc2Image.from_filename(p_irreg, resolution=2)
+    assert 'offsets' not in img_ir2.header.dimensions['time']
+    assert 'widths' not in img_ir2.header.dimensions['time']
+
+    # Level 1 with irregular time missing widths drops stale widths cleanly + full_len None non-spatial
+    p_irreg_now = tmp_path / 'pyr_irreg_nowidth.mnc'
+    with h5py.File(p_irreg_now, 'w') as h5:
+        root = h5.create_group('minc-2.0')
+        root.attrs['class'] = np.bytes_(b'real___')
+        root.create_group('info')
+        dgrp = root.create_group('dimensions')
+        dt_ds = dgrp.create_dataset('time', data=np.array([0.0, 2.0, 4.0, 6.0], dtype=np.float64))
+        dt_ds.attrs['length'] = np.uint32(4)
+        dt_ds.attrs['spacing'] = np.bytes_(b'irregular')
+        dt_ds.attrs['step'] = np.float64(2.0)
+        dgrp.create_dataset('time-width', data=np.array([1.0], dtype=np.float64))  # too short
+        for name in ('zspace', 'yspace', 'xspace'):
+            ds = dgrp.create_dataset(name, data=np.float64(0.0))
+            ds.attrs['length'] = np.uint32(4)
+            ds.attrs['spacing'] = np.bytes_(b'regular__')
+            ds.attrs['step'] = np.float64(1.0)
+            ds.attrs['start'] = np.float64(0.0)
+        ig = root.create_group('image')
+        d0 = ig.create_group('0').create_dataset(
+            'image', data=np.zeros((4, 4, 4, 4), dtype=np.float32)
+        )
+        d0.attrs['dimorder'] = np.bytes_(b'time,zspace,yspace,xspace')
+        d1 = ig.create_group('1').create_dataset(
+            'image', data=np.zeros((2, 2, 2, 2), dtype=np.float32)
+        )
+        d1.attrs['dimorder'] = np.bytes_(b'time,zspace,yspace,xspace')
+    img_now = Minc2Image.from_filename(p_irreg_now, resolution=1)
+    assert_allclose(img_now.header.dimensions['time']['offsets'], [1.0, 5.0])
+    assert 'widths' not in img_now.header.dimensions['time']
+
+    # Thumbnail-only file (no level 0) with non-spatial dim lacking length attribute -> full_len None
+    p_thumb_only = tmp_path / 'pyr_thumb_only.mnc'
+    with h5py.File(p_thumb_only, 'w') as h5:
+        root = h5.create_group('minc-2.0')
+        root.attrs['class'] = np.bytes_(b'real___')
+        root.create_group('info')
+        dgrp = root.create_group('dimensions')
+        dt_ds = dgrp.create_dataset('time', data=np.float64(0.0))
+        dt_ds.attrs['step'] = np.float64(2.0)  # intentionally omit 'length'
+        for name in ('zspace', 'yspace', 'xspace'):
+            ds = dgrp.create_dataset(name, data=np.float64(0.0))
+            ds.attrs['spacing'] = np.bytes_(b'regular__')
+            ds.attrs['step'] = np.float64(1.0)
+            ds.attrs['start'] = np.float64(0.0)
+        ig = root.create_group('image')
+        d1 = ig.create_group('1').create_dataset(
+            'image', data=np.zeros((2, 2, 2, 2), dtype=np.float32)
+        )
+        d1.attrs['dimorder'] = np.bytes_(b'time,zspace,yspace,xspace')
+    img_to = Minc2Image.from_filename(p_thumb_only, resolution=1)
+    assert img_to.header.dimensions['time']['step'] == 2.0
+    assert img_to.header.dimensions['zspace']['step'] == 2.0

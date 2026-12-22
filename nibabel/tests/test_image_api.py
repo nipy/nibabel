@@ -23,7 +23,6 @@ What is the image API?
   cached, but False otherwise.
 """
 
-import gc
 import io
 import pathlib
 import sys
@@ -850,66 +849,10 @@ class TestNifti2API(TestNifti1API):
     klass = image_maker = Nifti2Image
 
 
-class TestMinc1API(ImageHeaderAPI):
+class TestMinc1API(ImageHeaderAPI, SerializeMixin, DtypeOverrideMixin):
     klass = image_maker = Minc1Image
     loader = minc1.load
     example_images = MINC1_EXAMPLE_IMAGES
-    can_save = False
-
-    def validate_read_only_serializable(self, imaker, params):
-        assert issubclass(self.klass, SerializableImage)
-        img = imaker()
-        # Read-only formats reject serialization writes
-        with pytest.raises(NotImplementedError):
-            img.to_bytes()
-        with pytest.raises(NotImplementedError):
-            img.to_stream(io.BytesIO())
-        if not params['is_proxy']:
-            return
-        fname = img.get_filename()
-        assert fname is not None
-        raw_bytes = pathlib.Path(fname).read_bytes()
-        img_b = self.klass.from_bytes(raw_bytes)
-        assert img_b.shape == img.shape
-        assert img_b.header.get_zooms() == img.header.get_zooms()
-        assert_almost_equal(img_b.affine, img.affine)
-        assert_array_equal(img_b.get_fdata(), img.get_fdata())
-        with open(fname, 'rb') as fobj:
-            img_s = self.klass.from_stream(fobj)
-            assert img_s.shape == img.shape
-            assert img_s.header.get_zooms() == img.header.get_zooms()
-            assert_almost_equal(img_s.affine, img.affine)
-            assert_array_equal(img_s.get_fdata(), img.get_fdata())
-            assert not fobj.closed
-        stream = io.BytesIO(raw_bytes)
-        img_bio = self.klass.from_stream(stream)
-        assert_array_equal(img_bio.get_fdata(), img.get_fdata())
-        del img_bio
-        gc.collect()
-        assert not stream.closed
-
-    def validate_minc_header_protocol(self, imaker, params):
-        img = imaker()
-        hdr = img.header
-        assert hdr == hdr.copy()
-        assert isinstance(str(hdr), str)
-        assert isinstance(repr(hdr), str)
-        if not params['is_proxy']:
-            return
-        fname = img.get_filename()
-        assert fname is not None
-        raw_bytes = pathlib.Path(fname).read_bytes()
-        stream = io.BytesIO(raw_bytes)
-        hdr_rt = self.klass.header_class.from_fileobj(stream)
-        assert not stream.closed
-        assert hdr_rt == hdr
-
-
-@pytest.mark.skipif(not have_h5py, reason='Need h5py >= 3.11 for these tests')
-class TestMinc2API(ImageHeaderAPI, SerializeMixin, DtypeOverrideMixin):
-    klass = image_maker = Minc2Image
-    loader = minc2.load
-    example_images = MINC2_EXAMPLE_IMAGES
     example_shapes = ((2, 3, 4), (2, 3, 4, 5))  # MINC requires >= 3D to save
     storable_dtypes = (
         np.uint8,
@@ -917,13 +860,13 @@ class TestMinc2API(ImageHeaderAPI, SerializeMixin, DtypeOverrideMixin):
         np.int32,
         np.float32,
         np.float64,
-        np.complex64,
     )
     has_scaling = True
-    can_save = have_h5py
+    can_save = True
     standard_extension = '.mnc'
 
     def validate_minc_header_protocol(self, imaker, params):
+        assert issubclass(self.klass, SerializableImage)
         img = imaker()
         hdr = img.header
         assert hdr == hdr.copy()
@@ -949,13 +892,26 @@ class TestMinc2API(ImageHeaderAPI, SerializeMixin, DtypeOverrideMixin):
         assert hdr_file == hdr
 
 
+@pytest.mark.skipif(not have_h5py, reason='Need h5py >= 3.11 for these tests')
+class TestMinc2API(TestMinc1API):
+    klass = image_maker = Minc2Image
+    loader = minc2.load
+    example_images = MINC2_EXAMPLE_IMAGES
+    storable_dtypes = TestMinc1API.storable_dtypes + (np.complex64,)
+    can_save = have_h5py
+
+
 def test_minc2_api_no_h5py_behavior():
-    """Verify Minc2Image API flags and read-only behavior when h5py is absent."""
-    assert TestMinc1API.can_save is False
+    """Verify Minc1Image/Minc2Image API flags and behavior when h5py is absent."""
+    assert TestMinc1API.can_save is True
+    assert Minc1Image.rw is True
     assert TestMinc2API.can_save is have_h5py
     assert Minc2Image.rw is have_h5py
+    arr = np.arange(24, dtype=np.float32).reshape((2, 3, 4))
+    m1 = Minc1Image(arr, np.eye(4))
+    m1_rt = Minc1Image.from_bytes(m1.to_bytes())
+    assert_array_equal(m1_rt.get_fdata(), arr)
     if not have_h5py:
-        arr = np.arange(24, dtype=np.float32).reshape((2, 3, 4))
         img = Minc2Image(arr, np.eye(4))
         assert img.shape == (2, 3, 4)
         assert_array_equal(img.get_fdata(), arr)

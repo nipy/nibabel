@@ -368,3 +368,209 @@ def test_cdf1_unsigned_32bit_offsets(vsize, begin, base_pos):
         _, _, _, _, _, _, _, decoded_begin, decoded_vsize = f._read_var()
         assert decoded_vsize == vsize
         assert decoded_begin == begin
+
+
+def test_scalar_assign_value():
+    """FIO-17: assignValue works on 0-D scalar variables as well as 1-D length-1 vars."""
+    buf = BytesIO()
+    with netcdf_file(buf, 'w') as f:
+        f.createDimension('one', 1)
+        v_int = f.createVariable('scalar_i', 'i', ())
+        v_int.assignValue(42)
+        v_dbl = f.createVariable('scalar_d', 'd', ())
+        v_dbl.assignValue(3.141592653589793)
+        v_1d = f.createVariable('len1_f', 'f', ('one',))
+        v_1d.assignValue(1.5)
+        f.flush()
+        raw = buf.getvalue()
+
+    with netcdf_file(BytesIO(raw), 'r') as f:
+        assert f.variables['scalar_i'].shape == ()
+        assert f.variables['scalar_i'].getValue() == 42
+        assert f.variables['scalar_d'].shape == ()
+        assert f.variables['scalar_d'].getValue() == pytest.approx(3.141592653589793, rel=1e-15)
+        assert f.variables['len1_f'].shape == (1,)
+        assert f.variables['len1_f'].getValue() == pytest.approx(1.5)
+
+
+def test_variable_definition_order_preserved():
+    """FIO-17: _write_var_array preserves creation order (e.g., large image last)."""
+    buf = BytesIO()
+    with netcdf_file(buf, 'w') as f:
+        f.createDimension('z', 2)
+        f.createDimension('y', 3)
+        f.createDimension('x', 4)
+        root = f.createVariable('rootvariable', 'i', ())
+        root.assignValue(0)
+        z = f.createVariable('zspace', 'i', ())
+        z.assignValue(0)
+        imin = f.createVariable('image-min', 'd', ('z',))
+        imin[:] = [0.0, 1.0]
+        img = f.createVariable('image', 'h', ('z', 'y', 'x'))
+        img[:] = np.arange(24, dtype='>i2').reshape((2, 3, 4))
+        f.flush()
+        raw = buf.getvalue()
+
+    with netcdf_file(BytesIO(raw), 'r') as f:
+        assert list(f.variables.keys()) == ['rootvariable', 'zspace', 'image-min', 'image']
+        assert np.array_equal(f.variables['image'][:], np.arange(24, dtype='>i2').reshape((2, 3, 4)))
+
+    # With mixed record and fixed variables, fixed vars remain before record vars,
+    # preserving insertion order within each group.
+    buf_rec = BytesIO()
+    with netcdf_file(buf_rec, 'w') as f:
+        f.createDimension('rec', None)
+        f.createDimension('x', 3)
+        r1 = f.createVariable('rec_first', 'i', ('rec',))
+        r1[:] = [10, 20]
+        f1 = f.createVariable('fixed_small', 'i', ())
+        f1.assignValue(7)
+        r2 = f.createVariable('rec_second', 'f', ('rec',))
+        r2[:] = [1.5, 2.5]
+        f2 = f.createVariable('fixed_big', 'i', ('x',))
+        f2[:] = [1, 2, 3]
+        f.flush()
+        raw_rec = buf_rec.getvalue()
+
+    with netcdf_file(BytesIO(raw_rec), 'r') as f:
+        assert list(f.variables.keys()) == ['fixed_small', 'fixed_big', 'rec_first', 'rec_second']
+        assert f.variables['fixed_small'].getValue() == 7
+        assert np.array_equal(f.variables['fixed_big'][:], np.array([1, 2, 3], dtype='>i4'))
+        assert np.array_equal(f.variables['rec_first'][:], np.array([10, 20], dtype='>i4'))
+        assert np.allclose(f.variables['rec_second'][:], [1.5, 2.5])
+
+
+def test_attribute_types_float_double_bytes_int64():
+    """FIO-17: Python float -> NC_DOUBLE, explicit float32 -> NC_FLOAT, bytes/np.bytes_ -> NC_CHAR, int64 validated."""
+    precise = 1.0 / 3.0  # distinguishes float64 from float32
+    buf = BytesIO()
+    with netcdf_file(buf, 'w') as f:
+        f.py_float = precise
+        f.py_float_list = [0.0, precise, -2.5]
+        f.mixed_list = [0, 0.5, 1.0]
+        f.np_f32 = np.float32(1.25)
+        f.np_f32_arr = np.array([1.25, 2.5], dtype=np.float32)
+        f.np_f64 = np.float64(precise)
+        f.py_bytes = b'unsigned'
+        f.np_bytes = np.bytes_(b'regular__')
+        f.empty_bytes = b''
+        f.empty_np_bytes = np.bytes_(b'')
+        f.py_str = 'MINC standard variable'
+        f.np_str = np.str_('centre')
+        f.int64_ok = np.array([-10, 0, 2**31 - 1], dtype=np.int64)
+        f.int64_scalar_ok = np.int64(-12345)
+        f.flush()
+        raw = buf.getvalue()
+
+    with netcdf_file(BytesIO(raw), 'r') as f:
+        assert isinstance(f.py_float, np.float64)
+        assert f.py_float == precise
+        assert f.py_float_list.dtype == np.dtype('>f8')
+        assert np.array_equal(f.py_float_list, np.array([0.0, precise, -2.5], dtype='>f8'))
+        assert f.mixed_list.dtype == np.dtype('>f8')
+        assert np.array_equal(f.mixed_list, np.array([0.0, 0.5, 1.0], dtype='>f8'))
+        assert isinstance(f.np_f32, np.float32)
+        assert f.np_f32 == np.float32(1.25)
+        assert f.np_f32_arr.dtype == np.dtype('>f4')
+        assert isinstance(f.np_f64, np.float64)
+        assert f.np_f64 == precise
+        assert f.py_bytes == b'unsigned'
+        assert f.np_bytes == b'regular__'
+        assert f.empty_bytes == b''
+        assert f.empty_np_bytes == b''
+        assert f.py_str == b'MINC standard variable'
+        assert f.np_str == b'centre'
+        assert f.int64_ok.dtype == np.dtype('>i4')
+        assert np.array_equal(f.int64_ok, np.array([-10, 0, 2**31 - 1], dtype='>i4'))
+        assert isinstance(f.int64_scalar_ok, np.signedinteger)
+        assert f.int64_scalar_ok.dtype == np.dtype(np.int32)
+        assert int(f.int64_scalar_ok) == -12345
+
+    # Out-of-range int64 / Python int attributes must raise ValueError
+    for bad_val in (
+        np.array([0, 1 << 31], dtype=np.int64),
+        np.array([-(1 << 31) - 1], dtype=np.int64),
+        np.int64(1 << 40),
+        1 << 40,
+    ):
+        bad_buf = BytesIO()
+        f_bad = netcdf_file(bad_buf, 'w')
+        f_bad.bad = bad_val
+        with pytest.raises(ValueError, match='32-bit'):
+            f_bad.flush()
+        f_bad.mode = 'r'
+        f_bad.close()
+
+
+@pytest.mark.parametrize(
+    ('nbytes', 'expected_packed'),
+    [
+        ((1 << 31) + 4, (1 << 31) + 4),
+        ((1 << 32) - 8, (1 << 32) - 8),
+        ((1 << 32) - 4, 0xFFFFFFFF),
+        (1 << 32, 0xFFFFFFFF),
+        (1 << 33, 0xFFFFFFFF),
+    ],
+)
+def test_vsize_unsigned_and_large_sentinel(nbytes, expected_packed):
+    """FIO-17: _write_var_metadata packs vsize as unsigned >I with 0xFFFFFFFF sentinel >= 2**32 - 4."""
+
+    class _FakeData:
+        def __init__(self, size, itemsize):
+            self.size = size
+            self.itemsize = itemsize
+
+    class _FakeVar:
+        isrec = False
+        dimensions = ('x',)
+        _attributes = {}
+
+        def __init__(self, size, itemsize):
+            self.data = _FakeData(size, itemsize)
+
+        def typecode(self):
+            return 'i'
+
+        def itemsize(self):
+            return 4
+
+    buf = BytesIO()
+    f = netcdf_file(buf, 'w', version=2)
+    f.createDimension('x', 4)
+    f.variables['big'] = _FakeVar(nbytes // 4, 4)
+    f._write_var_metadata('big')
+    raw = buf.getvalue()
+    # Clean close without rewriting fake variable data
+    f.mode = 'r'
+    f.close()
+
+    # Layout: name('big'=8B) + ndims(4B) + dimid(4B) + ABSENT atts(8B) + NC_INT(4B) + vsize(4B) + begin(8B)
+    vsize_offset = 8 + 4 + 4 + 8 + 4
+    packed_vsize = struct.unpack('>I', raw[vsize_offset : vsize_offset + 4])[0]
+    assert packed_vsize == expected_packed
+
+
+def test_cdf2_write_and_read():
+    """FIO-17: CDF-2 (version=2) writing emits CDF\\x02 magic with 64-bit offsets and scalar vars."""
+    buf = BytesIO()
+    with netcdf_file(buf, 'w', version=2) as f:
+        f.ident = b'cdf2-test'
+        f.createDimension('z', 2)
+        f.createDimension('y', 3)
+        zvar = f.createVariable('zspace', 'i', ())
+        zvar.assignValue(0)
+        zvar.step = 2.5
+        img = f.createVariable('image', 'h', ('z', 'y'))
+        img[:] = np.arange(6, dtype='>i2').reshape((2, 3))
+        f.flush()
+        raw = buf.getvalue()
+
+    assert raw[:4] == b'CDF\x02'
+    with netcdf_file(BytesIO(raw), 'r') as f:
+        assert f.version_byte == 2
+        assert f.ident == b'cdf2-test'
+        assert list(f.variables.keys()) == ['zspace', 'image']
+        assert f.variables['zspace'].getValue() == 0
+        assert isinstance(f.variables['zspace'].step, np.float64)
+        assert f.variables['zspace'].step == 2.5
+        assert np.array_equal(f.variables['image'][:], np.arange(6, dtype='>i2').reshape((2, 3)))
