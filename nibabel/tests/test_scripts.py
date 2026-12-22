@@ -442,7 +442,10 @@ def test_parrec2nii_with_data():
                 nlines += 1
 
         assert sorted(csv_keys) == ['diffusion b value number', 'gradient orientation number']
-        assert nlines == 8  # 8 volumes present in DTI.PAR
+        assert nlines == 7  # one row per volume, without the discarded trace
+        run_command(['parrec2nii', '--overwrite', '--keep-trace', '--volume-info', dti_par])
+        with open('DTI.ordering.csv') as csvfile:
+            assert len(csvfile.readlines()) == 9  # header and all 8 volumes
 
 
 @script_test
