@@ -108,6 +108,21 @@ def test_vox2out_vox():
         vox2out_vox(((2, 3, 4), np.eye(4), [1, 0, 1]))
 
 
+@pytest.mark.parametrize('shape', [(2,), (2, 3)])
+@pytest.mark.parametrize('as_sequence', [list, np.array])
+def test_vox2out_vox_preserves_input_shape(shape, as_sequence):
+    input_shape = as_sequence(shape)
+    in_affine = np.diag([2, 3, 4, 1])
+    zooms = (2, 3)[: len(shape)]
+    expected_affine = np.eye(4)
+    for axis, zoom in enumerate(zooms):
+        expected_affine[axis, axis] = zoom
+    output_shape, output_affine = vox2out_vox((input_shape, in_affine), zooms)
+    assert output_shape == shape
+    np.testing.assert_array_equal(output_affine, expected_affine)
+    np.testing.assert_array_equal(input_shape, shape)
+
+
 def test_slice2volume():
     # Get affine expressing selection of single slice from volume
     for axis, def_aff in zip(
