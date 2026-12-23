@@ -127,9 +127,26 @@ def test_shape_zooms():
         hdr.set_zooms((4.0, 3.0))
     with pytest.raises(HeaderDataError):
         hdr.set_zooms((4.0, 3.0, 2.0, 1.0))
-    # as do negative zooms
-    with pytest.raises(HeaderDataError):
-        hdr.set_zooms((4.0, 3.0, -2.0))
+    # as do negative, zero spatial, or NaN zooms
+    hdr.set_data_shape((1, 2, 3))
+    for bad_zooms in (
+        (4.0, 3.0, -2.0),
+        (0.0, 3.0, 2.0),
+        (4.0, 0.0, 2.0),
+        (4.0, 3.0, 0.0),
+        (np.nan, 3.0, 2.0),
+        (4.0, np.nan, 2.0),
+        (4.0, 3.0, np.nan),
+    ):
+        with pytest.raises(HeaderDataError, match='zooms must be positive'):
+            hdr.set_zooms(bad_zooms)
+    # 4D non-spatial zoom may be zero, but not negative or NaN
+    hdr.set_data_shape((1, 2, 3, 4))
+    hdr.set_zooms((4.0, 3.0, 2.0, 0.0))
+    assert hdr.get_zooms() == (4.0, 3.0, 2.0, 0.0)
+    for bad_4d_zooms in ((4.0, 3.0, 2.0, -1.0), (4.0, 3.0, 2.0, np.nan)):
+        with pytest.raises(HeaderDataError, match='zooms must be positive'):
+            hdr.set_zooms(bad_4d_zooms)
 
 
 def test_data_dtype():
@@ -456,7 +473,13 @@ class TestSpatialImage:
             )
 
             if not spatial_axes_first(img):
-                with pytest.raises(ValueError):
+                with pytest.raises(
+                    ValueError,
+                    match=(
+                        'Cannot predict position of spatial axes for image type '
+                        f'{img.__class__.__name__}'
+                    ),
+                ):
                     img.slicer
                 continue
 
@@ -582,6 +605,36 @@ class TestSpatialImage:
                     assert np.array_equal(sliced_data, sliced_img.dataobj)
                     assert np.array_equal(sliced_data, img.dataobj[sliceobj])
                     assert np.array_equal(sliced_data, img.get_fdata()[sliceobj])
+
+    def test_as_reoriented(self):
+        img_klass = self.image_class
+        aff = np.diag([-1.0, 2.0, 3.0, 1.0])
+        identity = [[0, 1], [1, 1], [2, 1]]
+        flip_x = [[0, -1], [1, 1], [2, 1]]
+
+        # 3D images always have spatial axes first
+        data3d = np.arange(24, dtype=np.int16).reshape((2, 3, 4))
+        img3d = img_klass(data3d, aff)
+        assert img3d.as_reoriented(identity) is img3d
+        reornt3d = img3d.as_reoriented(flip_x)
+        assert np.array_equal(np.asanyarray(reornt3d.dataobj), data3d[::-1])
+
+        # 4D images require spatial_axes_first(img)
+        data4d = np.arange(48, dtype=np.int16).reshape((2, 3, 4, 2))
+        img4d = img_klass(data4d, aff)
+        if not spatial_axes_first(img4d):
+            expected = (
+                f'Cannot reorient image type {img4d.__class__.__name__} '
+                'with non-spatial-first axes'
+            )
+            with pytest.raises(ValueError, match=expected):
+                img4d.as_reoriented(identity)
+            with pytest.raises(ValueError, match=expected):
+                img4d.as_reoriented(flip_x)
+        else:
+            assert img4d.as_reoriented(identity) is img4d
+            reornt4d = img4d.as_reoriented(flip_x)
+            assert np.array_equal(np.asanyarray(reornt4d.dataobj), data4d[::-1])
 
 
 class MmapImageMixin:

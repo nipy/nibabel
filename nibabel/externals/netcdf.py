@@ -267,11 +267,17 @@ class netcdf_file:
         self._recs = 0
         self._recsize = 0
 
+        self._base_pos = self.fp.tell() if mode in 'ra' else 0
         self._mm = None
         self._mm_buf = None
         if self.use_mmap:
             self._mm = mm.mmap(self.fp.fileno(), 0, access=mm.ACCESS_READ)
             self._mm_buf = np.frombuffer(self._mm, dtype=np.int8)
+            # CPython <= 3.15 calls lseek(fd, 0, SEEK_SET) in mmap.mmap on
+            # Windows (gh-68048). Seeking to SEEK_END first forces
+            # BufferedReader to discard stale readahead and resync the OS fd.
+            self.fp.seek(0, 2)
+            self.fp.seek(self._base_pos)
 
         self._attributes = {}
 
@@ -602,7 +608,12 @@ class netcdf_file:
         magic = self.fp.read(3)
         if not magic == b'CDF':
             raise TypeError(f"Error: {self.filename} is not a valid NetCDF 3 file")
-        self.__dict__['version_byte'] = frombuffer(self.fp.read(1), '>b')[0]
+        version_data = self.fp.read(1)
+        if len(version_data) != 1:
+            raise ValueError(f"Error: {self.filename} is truncated")
+        self.__dict__['version_byte'] = frombuffer(version_data, '>b')[0]
+        if self.version_byte not in (1, 2):
+            raise ValueError(f"Unsupported NetCDF version byte: {self.version_byte}")
 
         # Read file headers and set data.
         self._read_numrecs()
@@ -691,11 +702,12 @@ class netcdf_file:
                 # Calculate size to avoid problems with vsize (above)
                 a_size = reduce(mul, shape, 1) * size
                 if self.use_mmap:
-                    data = self._mm_buf[begin_:begin_+a_size].view(dtype=dtype_)
+                    start = self._base_pos + begin_
+                    data = self._mm_buf[start:start+a_size].view(dtype=dtype_)
                     data = data.reshape(shape)
                 else:
                     pos = self.fp.tell()
-                    self.fp.seek(begin_)
+                    self.fp.seek(self._base_pos + begin_)
                     data = frombuffer(self.fp.read(a_size), dtype=dtype_
                                       ).copy()
                     data = data.reshape(shape)
@@ -714,12 +726,13 @@ class netcdf_file:
 
             # Build rec array.
             if self.use_mmap:
-                buf = self._mm_buf[begin:begin+self._recs*self._recsize]
+                start = self._base_pos + begin
+                buf = self._mm_buf[start:start+self._recs*self._recsize]
                 rec_array = buf.view(dtype=dtypes)
                 rec_array = rec_array.reshape((self._recs,))
             else:
                 pos = self.fp.tell()
-                self.fp.seek(begin)
+                self.fp.seek(self._base_pos + begin)
                 rec_array = frombuffer(self.fp.read(self._recs*self._recsize),
                                        dtype=dtypes).copy()
                 rec_array = rec_array.reshape((self._recs,))
@@ -745,8 +758,8 @@ class netcdf_file:
 
         attributes = self._read_att_array()
         nc_type = self.fp.read(4)
-        vsize = self._unpack_int()
-        begin = [self._unpack_int, self._unpack_int64][self.version_byte-1]()
+        vsize = self._unpack_uint32()
+        begin = [self._unpack_uint32, self._unpack_int64][self.version_byte-1]()
 
         typecode, size = TYPEMAP[nc_type]
         dtype_ = f'>{typecode}'
@@ -785,11 +798,14 @@ class netcdf_file:
         return int(frombuffer(self.fp.read(4), '>i')[0])
     _unpack_int32 = _unpack_int
 
+    def _unpack_uint32(self):
+        return int(frombuffer(self.fp.read(4), '>I')[0])
+
     def _pack_int64(self, value):
         self.fp.write(array(value, '>q').tobytes())
 
     def _unpack_int64(self):
-        return frombuffer(self.fp.read(8), '>q')[0]
+        return int(frombuffer(self.fp.read(8), '>q')[0])
 
     def _pack_string(self, s):
         count = len(s)

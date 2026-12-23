@@ -2,6 +2,7 @@
 
 import pathlib
 import shutil
+import sys
 from os.path import dirname
 from os.path import join as pjoin
 from tempfile import TemporaryDirectory
@@ -9,6 +10,8 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from .. import (
+    Minc1Image,
+    Minc2Image,
     Nifti1Image,
     Nifti1Pair,
     Nifti2Image,
@@ -18,16 +21,19 @@ from .. import (
 )
 from .._compression import HAVE_ZSTD
 from ..filebasedimages import ImageFileError
-from ..loadsave import _signature_matches_extension, load, read_img_data
+from ..loadsave import _signature_matches_extension, load, read_img_data, save
 from ..openers import Opener
 from ..optpkg import optional_package
 from ..testing import deprecated_to, expires
 from ..tmpdirs import InTemporaryDirectory
 
 _, have_scipy, _ = optional_package('scipy')
+_, have_h5py, _ = optional_package('h5py', min_version='3.11')
 
 import pytest
-from numpy.testing import assert_almost_equal, assert_array_equal
+from numpy.testing import assert_allclose, assert_almost_equal, assert_array_equal
+
+needs_h5py = pytest.mark.skipif(not have_h5py, reason='h5py >= 3.11 is not installed')
 
 data_path = pjoin(dirname(__file__), 'data')
 
@@ -212,3 +218,99 @@ def test_read_img_data_nifti():
                 assert_array_equal(exp_offset, read_img_data(img_back))
             # Delete stuff that might hold onto file references
             del img, img_back, data_back
+
+
+@needs_h5py
+@pytest.mark.parametrize('ext', ['.mnc', '.mnc2', '.mnc.gz', '.mnc.bz2', '.mnc.zst'])
+def test_save_minc2_dispatch(tmp_path, ext):
+    """nib.save dispatches .mnc/.mnc2/compressed outputs to writable Minc2Image."""
+    if ext == '.mnc.zst' and not HAVE_ZSTD:
+        pytest.skip('zstandard is not installed')
+
+    aff = np.array(
+        [
+            [1.5, 0.0, 0.0, -6.0],
+            [0.0, 2.0, 0.0, -8.0],
+            [0.0, 0.0, 2.5, -10.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+    )
+    arr3d = np.arange(2 * 3 * 4, dtype=np.float32).reshape((2, 3, 4)) * 0.5
+    arr4d = np.arange(2 * 3 * 4 * 5, dtype=np.int16).reshape((2, 3, 4, 5))
+
+    sources = [
+        ('minc2_mem', Minc2Image(arr3d, aff)),
+        ('minc2_disk', Minc2Image.from_filename(pjoin(data_path, 'small.mnc'))),
+        ('nifti_3d', Nifti1Image(arr3d, aff)),
+        ('nifti_4d', Nifti1Image(arr4d, aff)),
+        ('minc1_3d', Minc1Image.from_filename(pjoin(data_path, 'tiny.mnc'))),
+        ('minc1_4d', Minc1Image.from_filename(pjoin(data_path, 'minc1_4d.mnc'))),
+    ]
+
+    for label, src_img in sources:
+        out_path = tmp_path / f'{label}{ext}'
+        save(src_img, out_path)
+        assert out_path.exists()
+        rt = load(out_path)
+        assert isinstance(rt, Minc2Image)
+        assert rt.shape == src_img.shape
+        assert_allclose(rt.affine, src_img.affine, rtol=1e-12, atol=1e-12)
+        assert_allclose(rt.get_fdata(), src_img.get_fdata(), rtol=1e-6, atol=1e-6)
+        if type(src_img) is Minc1Image:
+            assert rt.header.dim_names == src_img.header.dim_names
+            assert_allclose(rt.header.get_zooms(), src_img.header.get_zooms(), rtol=1e-12)
+            assert rt.header.info == src_img.header.info
+
+    # Verify string paths and dtype kwarg forwarding work cleanly
+    str_out = str(tmp_path / f'str_dtype{ext}')
+    save(Nifti1Image(arr3d, aff), str_out, dtype=np.float64)
+    rt_f64 = load(str_out)
+    assert isinstance(rt_f64, Minc2Image)
+    assert rt_f64.get_data_dtype() == np.dtype(np.float64)
+    assert_array_equal(rt_f64.get_fdata(), arr3d.astype(np.float64))
+
+
+@pytest.mark.thread_unsafe
+def test_save_minc_graceful_error_without_h5py(tmp_path, monkeypatch):
+    """When Minc2Image.rw is False / h5py is absent, nib.save fails gracefully."""
+    monkeypatch.setattr(Minc2Image, 'rw', False)
+    monkeypatch.setitem(sys.modules, 'h5py', None)
+
+    arr = np.arange(24, dtype=np.float32).reshape((2, 3, 4))
+    aff = np.eye(4)
+    nifti_img = Nifti1Image(arr, aff)
+    minc1_img = Minc1Image.from_filename(pjoin(data_path, 'tiny.mnc'))
+    minc2_img = Minc2Image(arr, aff)
+
+    # .mnc falls back to read-only Minc1Image -> NotImplementedError
+    for name, img in (('nifti', nifti_img), ('minc1', minc1_img), ('minc2', minc2_img)):
+        out_mnc = tmp_path / f'{name}.mnc'
+        with pytest.raises(NotImplementedError):
+            save(img, out_mnc)
+        assert not out_mnc.exists()
+
+    # .mnc2 matches only Minc2Image -> helpful ImportError mentioning nibabel[minc2]
+    for name, img in (('nifti', nifti_img), ('minc1', minc1_img), ('minc2', minc2_img)):
+        out_mnc2 = tmp_path / f'{name}.mnc2'
+        with pytest.raises(ImportError, match=r'nibabel\[minc2\]'):
+            save(img, out_mnc2)
+        assert not out_mnc2.exists()
+
+
+def test_save_minc_real_no_h5py_env(tmp_path):
+    """In an unpatched no-h5py environment, Minc2Image.rw is False and save fails cleanly."""
+    assert Minc1Image.rw is False
+    assert Minc2Image.rw is have_h5py
+    if have_h5py:
+        return
+
+    arr = np.arange(24, dtype=np.float32).reshape((2, 3, 4))
+    nifti_img = Nifti1Image(arr, np.eye(4))
+    out_mnc = tmp_path / 'no_h5py.mnc'
+    out_mnc2 = tmp_path / 'no_h5py.mnc2'
+    with pytest.raises(NotImplementedError):
+        save(nifti_img, out_mnc)
+    with pytest.raises(ImportError, match=r'nibabel\[minc2\]'):
+        save(nifti_img, out_mnc2)
+    assert not out_mnc.exists()
+    assert not out_mnc2.exists()

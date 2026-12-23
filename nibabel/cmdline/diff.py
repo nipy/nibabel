@@ -20,12 +20,14 @@ import os
 import re
 import sys
 from collections import OrderedDict
+from collections.abc import Mapping
 from optparse import Option, OptionParser
 
 import numpy as np
 
 import nibabel as nib
 import nibabel.cmdline.utils
+from nibabel.minc1 import MincHeader
 
 
 def get_opt_parser():
@@ -85,6 +87,58 @@ def get_opt_parser():
     return p
 
 
+def _header_as_mapping(header):
+    """Return a mapping view of header fields.
+
+    Mapping headers (such as :class:`~nibabel.wrapstruct.WrapStruct`
+    subclasses and plain dicts) are returned unchanged. Non-mapping
+    :class:`~nibabel.spatialimages.SpatialHeader` subclasses (such as
+    ``MincHeader``, ``AFNIHeader``, and ``PARRECHeader``) are converted to an
+    ordered dictionary of readable header fields.
+    """
+    if hasattr(header, 'keys') and hasattr(header, '__getitem__'):
+        return header
+
+    fields = {}
+    if hasattr(header, 'get_data_dtype'):
+        fields['data_dtype'] = header.get_data_dtype()
+    if hasattr(header, 'get_data_shape'):
+        fields['data_shape'] = header.get_data_shape()
+    if hasattr(header, 'get_zooms'):
+        fields['zooms'] = header.get_zooms()
+
+    if isinstance(header, MincHeader):
+        fields['dim_names'] = header.dim_names
+        fields['dim_units'] = header.get_dim_units()
+        fields['spacetype'] = header.get_spacetype()
+        fields['volume_class'] = header.volume_class
+        fields['minc_version'] = header.minc_version
+        fields['ident'] = header.ident
+        fields['history'] = header.history
+        try:
+            fields['affine'] = header.get_best_affine()
+        except Exception:
+            pass
+        fields['dimensions'] = header.dimensions
+        fields['global_attrs'] = header.global_attrs
+        fields['info'] = header.info
+        fields['labels'] = header.labels
+    else:
+        if hasattr(header, 'get_best_affine'):
+            try:
+                fields['affine'] = header.get_best_affine()
+            except Exception:
+                pass
+        if hasattr(header, 'info') and isinstance(header.info, Mapping):
+            # e.g. AFNIHeader
+            fields.update(header.info)
+        elif hasattr(header, 'general_info') and isinstance(header.general_info, Mapping):
+            # e.g. PARRECHeader
+            fields.update(header.general_info)
+
+    return fields
+
+
 def are_values_different(*values):
     """Generically compare values, return True if different
 
@@ -130,8 +184,20 @@ def are_values_different(*values):
                     return True
             elif np.any(value0 != value):
                 return True
-        elif value0 is np.nan:
-            if value is not np.nan:
+        elif isinstance(value0, dict):
+            if value0.keys() != value.keys():
+                return True
+            for k in value0:
+                if are_values_different(value0[k], value[k]):
+                    return True
+        elif isinstance(value0, (list, tuple)):
+            if len(value0) != len(value):
+                return True
+            for item0, item in zip(value0, value):
+                if are_values_different(item0, item):
+                    return True
+        elif isinstance(value0, (float, np.floating)) and np.isnan(value0):
+            if not np.isnan(value):
                 return True
         elif value0 != value:
             return True
@@ -139,12 +205,21 @@ def are_values_different(*values):
     return False
 
 
+def _get_header_field(header_map, field):
+    if hasattr(header_map, 'get'):
+        return header_map.get(field)
+    try:
+        return header_map[field]
+    except KeyError:
+        return None
+
+
 def get_headers_diff(file_headers, names=None):
     """Get difference between headers
 
     Parameters
     ----------
-    file_headers: list of actual headers (dicts) from files
+    file_headers: list of actual headers (dicts or header objects) from files
     names: list of header fields to test
 
     Returns
@@ -154,14 +229,20 @@ def get_headers_diff(file_headers, names=None):
       values per each file
     """
     difference = OrderedDict()
+    header_maps = [_header_as_mapping(header) for header in file_headers]
     fields = names
 
     if names is None:
-        fields = file_headers[0].keys()
+        if all(
+            hasattr(header, 'keys') and hasattr(header, '__getitem__') for header in file_headers
+        ):
+            fields = file_headers[0].keys()
+        else:
+            fields = list(dict.fromkeys(field for hm in header_maps for field in hm))
 
     # for each header field
     for field in fields:
-        values = [header.get(field) for header in file_headers]  # get corresponding value
+        values = [_get_header_field(hm, field) for hm in header_maps]  # get corresponding value
 
         # if these values are different, store them in a dictionary
         if are_values_different(*values):
@@ -329,13 +410,11 @@ def diff(
 
     # signals "all fields"
     if header_fields == 'all':
-        # TODO: header fields might vary across file types,
-        # thus prior sensing would be needed
-        header_fields = file_headers[0].keys()
+        names = None
     else:
-        header_fields = header_fields.split(',')
+        names = header_fields.split(',')
 
-    diff = get_headers_diff(file_headers, header_fields)
+    diff = get_headers_diff(file_headers, names)
 
     data_md5_diffs = get_data_hash_diff(files, dtype)
     if data_md5_diffs:
