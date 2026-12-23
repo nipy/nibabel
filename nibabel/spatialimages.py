@@ -265,7 +265,7 @@ class SpatialHeader(FileBasedHeader, SpatialProtocol):
         ndim = len(shape)
         if len(zooms) != ndim:
             raise HeaderDataError(f'Expecting {ndim} zoom values for ndim {ndim}')
-        if any(z <= 0 for z in zooms[:3]) or any(z < 0 for z in zooms[3:]):
+        if any(not (z > 0) for z in zooms[:3]) or any(not (z >= 0) for z in zooms[3:]):
             raise HeaderDataError('zooms must be positive')
         self._zooms = zooms
 
@@ -373,7 +373,7 @@ class SpatialFirstSlicer(ty.Generic[SpatialImgT]):
 
         if not spatial_axes_first(img):
             raise ValueError(
-                'Cannot predict position of spatial axes for image type {img.__class__.__name__}'
+                f'Cannot predict position of spatial axes for image type {img.__class__.__name__}'
             )
         self.img = img
 
@@ -683,6 +683,14 @@ metadata:
         Subclasses should override this if they have additional requirements
         when re-orienting an image.
         """
+
+        # Local import to avoid circular import on module load
+        from .imageclasses import spatial_axes_first
+
+        if not spatial_axes_first(self):
+            raise ValueError(
+                f'Cannot reorient image type {self.__class__.__name__} with non-spatial-first axes'
+            )
 
         if np.array_equal(ornt, [[0, 1], [1, 1], [2, 1]]):
             return self
