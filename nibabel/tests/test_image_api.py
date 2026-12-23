@@ -23,6 +23,8 @@ What is the image API?
   cached, but False otherwise.
 """
 
+import bz2
+import gzip
 import io
 import pathlib
 import sys
@@ -44,6 +46,7 @@ import pytest
 from numpy.exceptions import ComplexWarning
 from numpy.testing import assert_allclose, assert_almost_equal, assert_array_equal
 
+from nibabel._compression import HAVE_ZSTD, zstd
 from nibabel.arraywriters import WriterError
 from nibabel.spatialimages import HeaderDataError
 from nibabel.testing import (
@@ -611,6 +614,30 @@ class SerializeMixin:
                 del img_a
                 del img_b
 
+    def validate_from_compressed(self, imaker, params):
+        img = imaker()
+        klass = getattr(self, 'klass', img.__class__)
+        img_bytes = img.to_bytes()
+
+        compressors = [gzip.compress, bz2.compress]
+        if HAVE_ZSTD:
+            compressors.append(zstd.compress)
+
+        for compress in compressors:
+            compressed = compress(img_bytes)
+            assert compressed != img_bytes
+
+            from_bytes = klass.from_bytes(compressed)
+            assert from_bytes.to_bytes() == img_bytes
+            assert self._header_eq(img.header, from_bytes.header)
+            assert np.array_equal(img.get_fdata(), from_bytes.get_fdata())
+
+            stream = io.BytesIO(compressed)
+            from_stream = klass.from_stream(stream)
+            assert from_stream.to_bytes() == img_bytes
+            # We did not open the stream, so we do not close it
+            assert not stream.closed
+
     @pytest.fixture(autouse=True)
     def setup_method(self, httpserver, tmp_path):
         """Make pytest fixtures available to validate functions"""
@@ -632,8 +659,14 @@ class SerializeMixin:
         assert rt_img.to_bytes() == img_bytes
         assert self._header_eq(img.header, rt_img.header)
         assert np.array_equal(img.get_fdata(), rt_img.get_fdata())
+
+        # Compressed files are recognized without a file name
+        server.expect_oneshot_request('/img.gz').respond_with_data(gzip.compress(img_bytes))
+        gz_img = img.__class__.from_url(server.url_for('/img.gz'))
+        assert gz_img.to_bytes() == img_bytes
         del img
         del rt_img
+        del gz_img
 
     @pytest.mark.xfail(
         sys.version_info >= (3, 12),
