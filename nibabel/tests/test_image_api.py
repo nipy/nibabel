@@ -23,6 +23,7 @@ What is the image API?
   cached, but False otherwise.
 """
 
+import gc
 import io
 import pathlib
 import sys
@@ -75,6 +76,7 @@ from .. import (
 )
 from ..arrayproxy import get_obj_dtype
 from ..casting import have_binary128, sctypes
+from ..filebasedimages import SerializableImage
 from ..spatialimages import SpatialImage
 from ..tmpdirs import InTemporaryDirectory
 from .test_api_validators import ValidateAPI
@@ -847,6 +849,55 @@ class TestMinc1API(ImageHeaderAPI):
     klass = image_maker = Minc1Image
     loader = minc1.load
     example_images = MINC1_EXAMPLE_IMAGES
+    can_save = False
+
+    def validate_read_only_serializable(self, imaker, params):
+        assert issubclass(self.klass, SerializableImage)
+        img = imaker()
+        # Read-only formats reject serialization writes
+        with pytest.raises(NotImplementedError):
+            img.to_bytes()
+        with pytest.raises(NotImplementedError):
+            img.to_stream(io.BytesIO())
+        if not params['is_proxy']:
+            return
+        fname = img.get_filename()
+        assert fname is not None
+        raw_bytes = pathlib.Path(fname).read_bytes()
+        img_b = self.klass.from_bytes(raw_bytes)
+        assert img_b.shape == img.shape
+        assert img_b.header.get_zooms() == img.header.get_zooms()
+        assert_almost_equal(img_b.affine, img.affine)
+        assert_array_equal(img_b.get_fdata(), img.get_fdata())
+        with open(fname, 'rb') as fobj:
+            img_s = self.klass.from_stream(fobj)
+            assert img_s.shape == img.shape
+            assert img_s.header.get_zooms() == img.header.get_zooms()
+            assert_almost_equal(img_s.affine, img.affine)
+            assert_array_equal(img_s.get_fdata(), img.get_fdata())
+            assert not fobj.closed
+        stream = io.BytesIO(raw_bytes)
+        img_bio = self.klass.from_stream(stream)
+        assert_array_equal(img_bio.get_fdata(), img.get_fdata())
+        del img_bio
+        gc.collect()
+        assert not stream.closed
+
+    def validate_minc_header_protocol(self, imaker, params):
+        img = imaker()
+        hdr = img.header
+        assert hdr == hdr.copy()
+        assert isinstance(str(hdr), str)
+        assert isinstance(repr(hdr), str)
+        if not params['is_proxy']:
+            return
+        fname = img.get_filename()
+        assert fname is not None
+        raw_bytes = pathlib.Path(fname).read_bytes()
+        stream = io.BytesIO(raw_bytes)
+        hdr_rt = self.klass.header_class.from_fileobj(stream)
+        assert not stream.closed
+        assert hdr_rt == hdr
 
 
 class TestMinc2API(TestMinc1API):

@@ -17,6 +17,7 @@ import numpy as np
 
 import nibabel as nib
 import nibabel.cmdline.utils
+from nibabel.cmdline.diff import _header_as_mapping
 from nibabel.cmdline.utils import _err, ap, safe_get, table2string, verbose
 
 __copyright__ = 'Copyright (c) 2011-18 Yaroslav Halchenko and NiBabel contributors'
@@ -121,11 +122,12 @@ def proc_file(f, opts):
         row += ['']
 
     if opts.header_fields:
+        hdr_map = _header_as_mapping(h)
         # signals "all fields"
         if opts.header_fields == 'all':
             # TODO: might vary across file types, thus prior sensing
             # would be needed
-            header_fields = h.keys()
+            header_fields = hdr_map.keys()
         else:
             header_fields = opts.header_fields.split(',')
 
@@ -133,9 +135,17 @@ def proc_file(f, opts):
             if not field:  # skip empty
                 continue
             try:
-                row += [str(h[field])]
-            except (KeyError, ValueError):
+                val = hdr_map[field]
+            except (KeyError, ValueError, TypeError):
                 row += [_err()]
+            else:
+                val_str = str(val)
+                if hdr_map is not h:
+                    if '\n' in val_str:
+                        val_str = ' '.join(val_str.splitlines())
+                    if val_str.startswith('@'):
+                        val_str = '@c' + val_str
+                row += [val_str]
 
     try:
         if (

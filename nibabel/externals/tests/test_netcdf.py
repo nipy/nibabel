@@ -1,5 +1,7 @@
 """ Tests for netcdf """
 
+import os
+import struct
 from contextlib import contextmanager
 from glob import glob
 from io import BytesIO
@@ -9,6 +11,7 @@ from os.path import join as pjoin
 import numpy as np
 import pytest
 
+from .. import netcdf as netcdf_mod
 from ..netcdf import netcdf_file
 
 TEST_DATA_PATH = pjoin(dirname(__file__), 'data')
@@ -177,3 +180,191 @@ def test_ticket_1720():
         assert float_var.units == b'metres'
         assert float_var.shape == (10,)
         assert np.allclose(float_var[:], items)
+
+
+def test_unsupported_version_byte():
+    # CDF-5 and other unknown version bytes must raise ValueError cleanly
+    for version_byte in (0, 3, 5, 255):
+        stream = BytesIO(b'CDF' + bytes([version_byte]) + b'\x00' * 32)
+        with pytest.raises(ValueError, match='Unsupported NetCDF version byte'):
+            netcdf_file(stream, 'r')
+
+    # Truncated before version byte
+    with pytest.raises(ValueError, match='truncated'):
+        netcdf_file(BytesIO(b'CDF'), 'r')
+
+
+@pytest.mark.parametrize('version', [1, 2])
+def test_nonzero_stream_offset(tmp_path, version):
+    # Build a NetCDF stream containing both fixed and record variables
+    buf = BytesIO()
+    fixed_vals = np.arange(1, 7, dtype=np.int32)
+    rec_vals = np.array([10.5, 20.5, 30.5], dtype=np.float32)
+    with netcdf_file(buf, 'w', version=version) as f:
+        f.history = 'offset test'
+        f.createDimension('rec', None)
+        f.createDimension('x', len(fixed_vals))
+        v_fixed = f.createVariable('fixed', 'i', ('x',))
+        v_fixed[:] = fixed_vals
+        v_rec = f.createVariable('recvar', 'f', ('rec',))
+        v_rec[:] = rec_vals
+        f.flush()
+        raw_bytes = buf.getvalue()
+
+    prefix = b'PREFIX16BYTES!!!'
+    assert len(prefix) == 16
+
+    # Non-mmap file-like object positioned at pos > 0
+    sio = BytesIO(prefix + raw_bytes)
+    sio.seek(len(prefix))
+    with netcdf_file(sio, 'r', mmap=False) as f:
+        assert f._base_pos == len(prefix)
+        assert '_base_pos' not in f._attributes
+        assert f.history == b'offset test'
+        assert np.array_equal(f.variables['fixed'][:], fixed_vals)
+        assert np.allclose(f.variables['recvar'][:], rec_vals)
+
+    # Real file positioned at pos > 0 (both seek and buffered read), mmap=False and mmap=True
+    fname = tmp_path / f'offset_v{version}.nc'
+    fname.write_bytes(prefix + raw_bytes)
+    for use_mmap in (False, True):
+        for advance in ('seek', 'read'):
+            with open(fname, 'rb') as fobj:
+                if advance == 'seek':
+                    fobj.seek(len(prefix))
+                else:
+                    assert fobj.read(len(prefix)) == prefix
+                with netcdf_file(fobj, 'r', mmap=use_mmap) as f:
+                    assert f._base_pos == len(prefix)
+                    assert np.array_equal(f.variables['fixed'][:], fixed_vals)
+                    assert np.allclose(f.variables['recvar'][:], rec_vals)
+
+
+@pytest.mark.parametrize('version', [1, 2])
+@pytest.mark.parametrize('advance', ['seek', 'read'])
+def test_nonzero_stream_offset_mmap_rewinds_fd(tmp_path, monkeypatch, version, advance):
+    """Simulate CPython <= 3.15 Windows mmap.mmap lseek(fd, 0, SEEK_SET) (gh-68048)."""
+    buf = BytesIO()
+    fixed_vals = np.arange(1, 7, dtype=np.int32)
+    rec_vals = np.array([10.5, 20.5, 30.5], dtype=np.float32)
+    with netcdf_file(buf, 'w', version=version) as f:
+        # Exceed default 8 KiB BufferedReader buffer so stale readahead after
+        # os.lseek(fd, 0, SEEK_SET) would corrupt header parsing if not resynced.
+        f.history = 'win mmap rewind test ' + ('x' * 9000)
+        f.createDimension('rec', None)
+        f.createDimension('x', len(fixed_vals))
+        v_fixed = f.createVariable('fixed', 'i', ('x',))
+        v_fixed[:] = fixed_vals
+        v_rec = f.createVariable('recvar', 'f', ('rec',))
+        v_rec[:] = rec_vals
+        f.flush()
+        raw_bytes = buf.getvalue()
+
+    prefix = b'PREFIX16BYTES!!!'
+    fname = tmp_path / f'win_rewind_v{version}_{advance}.nc'
+    fname.write_bytes(prefix + raw_bytes)
+
+    real_mmap = netcdf_mod.mm.mmap
+    calls = []
+
+    def _rewinding_mmap(fileno, length, *args, **kwargs):
+        calls.append(fileno)
+        os.lseek(fileno, 0, os.SEEK_SET)
+        return real_mmap(fileno, length, *args, **kwargs)
+
+    monkeypatch.setattr(netcdf_mod.mm, 'mmap', _rewinding_mmap)
+
+    with open(fname, 'rb') as fobj:
+        if advance == 'seek':
+            fobj.seek(len(prefix))
+        else:
+            assert fobj.read(len(prefix)) == prefix
+        with netcdf_file(fobj, 'r', mmap=True) as f:
+            assert calls == [fobj.fileno()]
+            assert f._base_pos == len(prefix)
+            assert f.history == b'win mmap rewind test ' + (b'x' * 9000)
+            assert np.array_equal(f.variables['fixed'][:], fixed_vals)
+            assert np.allclose(f.variables['recvar'][:], rec_vals)
+
+
+class _SparseOffsetStream:
+    """Minimal seekable stream serving segments at arbitrary >= 2 GiB offsets."""
+
+    def __init__(self, segments):
+        self._segments = segments
+        self._pos = 0
+        self.seeks = []
+        self.closed = False
+
+    def tell(self):
+        return self._pos
+
+    def seek(self, offset, whence=0):
+        if whence != 0:
+            raise ValueError('Only absolute seek supported')
+        if offset < 0:
+            raise ValueError(f'Negative seek position: {offset}')
+        self._pos = offset
+        self.seeks.append(offset)
+        return self._pos
+
+    def read(self, n=-1):
+        if n == 0:
+            return b''
+        for start, data in self._segments:
+            end = start + len(data)
+            if start <= self._pos < end:
+                rel = self._pos - start
+                chunk = data[rel:] if n < 0 else data[rel : rel + n]
+                self._pos += len(chunk)
+                return chunk
+        return b''
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.mark.parametrize(
+    ('vsize', 'begin', 'base_pos'),
+    [
+        (0x80000004, 0x80000400, 0),
+        (0xFFFFFFFF, 0xFFFFFF00, 0),
+        (0x80000004, 0x80000400, 32),
+    ],
+)
+def test_cdf1_unsigned_32bit_offsets(vsize, begin, base_pos):
+    # Craft a valid CDF-1 header whose single int32 variable has >2 GiB vsize/begin
+    payload = struct.pack('>2i', 123456, -789012)
+    header = b''.join(
+        [
+            b'CDF\x01',
+            struct.pack('>I', 0),  # numrecs = 0
+            struct.pack('>II', 10, 1),  # NC_DIMENSION, count = 1
+            struct.pack('>I', 1) + b'x\x00\x00\x00' + struct.pack('>I', 2),  # dim 'x' = 2
+            b'\x00' * 8,  # ABSENT gatt_list
+            struct.pack('>II', 11, 1),  # NC_VARIABLE, count = 1
+            struct.pack('>I', 1) + b'v\x00\x00\x00',  # var name 'v'
+            struct.pack('>II', 1, 0),  # ndims = 1, dimid = 0
+            b'\x00' * 8,  # ABSENT vatt_list
+            struct.pack('>I', 4),  # NC_INT
+            struct.pack('>II', vsize, begin),  # unsigned 32-bit vsize and begin
+        ]
+    )
+    stream = _SparseOffsetStream([(base_pos, header), (base_pos + begin, payload)])
+    stream.seek(base_pos)
+
+    with netcdf_file(stream, 'r', mmap=False) as f:
+        assert f.version_byte == 1
+        assert base_pos + begin in stream.seeks
+        assert np.array_equal(f.variables['v'][:], np.array([123456, -789012], dtype='>i4'))
+
+    # Also verify _read_var decodes both vsize and begin as unsigned Python ints
+    stream2 = _SparseOffsetStream([(base_pos, header), (base_pos + begin, payload)])
+    stream2.seek(base_pos)
+    with netcdf_file(stream2, 'r', mmap=False) as f:
+        # Seek to start of variable entry (after CDF\x01 + numrecs + dim_list + gatt_list + NC_VARIABLE + count)
+        var_offset = 4 + 4 + (8 + 12) + 8 + 8
+        stream2.seek(base_pos + var_offset)
+        _, _, _, _, _, _, _, decoded_begin, decoded_vsize = f._read_var()
+        assert decoded_vsize == vsize
+        assert decoded_begin == begin

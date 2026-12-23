@@ -218,3 +218,38 @@ the PDDL version 1.0 available at http://opendatacommons.org/licenses/pddl/1.0/
 
 is courtesy of the University of Massachusetts Medical School, also released
 under the PDDL.
+
+MINC test data
+--------------
+
+The file::
+
+    nibabel/tests/data/small.mnc
+
+is a subsampled version of ``mni_icbm152_t1_tal_nlin_sym_09a.mnc`` from the
+MNI non-linear templates archive (McConnell Brain Imaging Centre, Montreal
+Neurological Institute, McGill University), subject to the MNI template
+license listed above.
+
+The files::
+
+    nibabel/tests/data/tiny.mnc
+    nibabel/tests/data/minc1_1_scale.mnc
+    nibabel/tests/data/minc1_4d.mnc
+    nibabel/tests/data/minc1-no-att.mnc
+    nibabel/tests/data/minc2_1_scale.mnc
+    nibabel/tests/data/minc2_4d.mnc
+    nibabel/tests/data/minc2-no-att.mnc
+
+are subsampled and converted test derivatives of ``canonical/avg152T1.mnc``
+(the MNI ICBM152 average T1 template distributed with SPM2), created for the
+NiBabel test suite by Matthew Brett, Robert D. Vincent, and Chris Markiewicz.
+
+The files::
+
+    nibabel/tests/data/minc2-4d-d.mnc
+    nibabel/tests/data/minc2_baddim.mnc
+
+are synthetic/constant-valued MINC2 test volumes created for the NiBabel test
+suite (pr/493 by Robert D. Vincent and pr/1237 by Chris Markiewicz) and are
+distributed under the NiBabel MIT license.
