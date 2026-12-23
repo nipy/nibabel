@@ -623,5 +623,16 @@ def concatenate(seqs, axis):
 
         return new_seq
 
-    new_seq._data = np.concatenate([seq._data for seq in seqs], axis=axis)
+    # Copy the sequences, as the data of a view (e.g., a sliced sequence) are
+    # not stored in the order of its elements.
+    data = [new_seq._data]
+    for seq in seqs[1:]:
+        if not np.array_equal(seq._lengths, new_seq._lengths):
+            raise ValueError(
+                'Array sequences must have elements of the same lengths to be '
+                f'concatenated along axis {axis}.'
+            )
+        data.append(seq.copy()._data)
+
+    new_seq._data = np.concatenate(data, axis=axis)
     return new_seq

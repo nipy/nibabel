@@ -596,3 +596,15 @@ def test_concatenate():
     new_seq = concatenate(seqs, axis=0)
     assert len(new_seq) == seq.common_shape[0] * len(seq)
     assert_array_equal(new_seq._data, seq._data.T.reshape((-1, 1)))
+
+    # Views do not store their data in the order of their sequences.
+    seq = SEQ_DATA['seq']
+    for idx in (slice(None, None, -1), slice(1, None), slice(None, None, 2)):
+        seqs = [seq[idx, [i]] for i in range(seq.common_shape[0])]
+        new_seq = concatenate(seqs, axis=1)
+        check_arr_seq(new_seq, SEQ_DATA['data'][idx])
+        assert new_seq._is_view is not True
+
+    # Sequences need the same lengths to be concatenated along another axis.
+    with pytest.raises(ValueError):
+        concatenate([seq[:, [0]], seq[::-1, [1]]], axis=1)
