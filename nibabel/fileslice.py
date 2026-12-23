@@ -48,6 +48,10 @@ def is_fancy(sliceobj):
     for slicer in sliceobj:
         if getattr(slicer, 'ndim', 0) > 0:  # ndarray always fancy, but scalars are safe
             return True
+        if isinstance(slicer, (bool, np.bool_)) or (
+            isinstance(slicer, np.ndarray) and slicer.dtype.kind == 'b'
+        ):
+            return True
         # slice or Ellipsis or None OK for  basic
         if isinstance(slicer, slice) or slicer in (None, Ellipsis):
             continue

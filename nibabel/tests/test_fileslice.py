@@ -58,6 +58,24 @@ def test_is_fancy():
     assert not is_fancy((1, None))
     # Check that actual False returned (rather than falsey)
     assert is_fancy(1) is False
+    assert is_fancy(0) is False
+    assert is_fancy(np.array(1)) is False
+    # Scalar booleans and 0-D boolean arrays are fancy indexing in NumPy
+    for bool_slicer in (
+        True,
+        False,
+        np.bool_(True),
+        np.bool_(False),
+        np.array(True),
+        np.array(False),
+    ):
+        assert is_fancy(bool_slicer) is True
+        assert is_fancy((bool_slicer,)) is True
+        assert is_fancy((0, bool_slicer)) is True
+        assert is_fancy((slice(None), bool_slicer)) is True
+    for true_slicer in (True, np.bool_(True), np.array(True)):
+        _check_slice(true_slicer)
+        _check_slice((true_slicer,))
 
 
 def test_canonical_slicers():
@@ -108,6 +126,20 @@ def test_canonical_slicers():
         canonical_slicers((np.array([1]), 1), shape)
     with pytest.raises(ValueError):
         canonical_slicers((1, np.array([1])), shape)
+    for bool_slicer in (
+        True,
+        False,
+        np.bool_(True),
+        np.bool_(False),
+        np.array(True),
+        np.array(False),
+    ):
+        with pytest.raises(ValueError, match='Cannot handle fancy indexing'):
+            canonical_slicers(bool_slicer, shape)
+        with pytest.raises(ValueError, match='Cannot handle fancy indexing'):
+            canonical_slicers((bool_slicer, 0), shape)
+        with pytest.raises(ValueError, match='Cannot handle fancy indexing'):
+            canonical_slicers((0, bool_slicer), shape)
     # Check out of range integer raises error
     with pytest.raises(ValueError):
         canonical_slicers((10,), shape)
@@ -788,6 +820,9 @@ def test_fileslice_errors():
     # Fancy indexing raises error
     with pytest.raises(ValueError):
         fileslice(fobj, (np.array([1]),), (2, 3, 4), arr.dtype)
+    for bool_slicer in (True, False, np.bool_(True), np.array(True)):
+        with pytest.raises(ValueError, match='Cannot handle fancy indexing'):
+            fileslice(fobj, bool_slicer, (2, 3, 4), arr.dtype)
 
 
 def test_fileslice_heuristic():
