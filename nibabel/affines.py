@@ -334,7 +334,8 @@ def obliquity(affine):
 
     """
     vs = voxel_sizes(affine)
-    best_cosines = np.abs(affine[:-1, :-1] / vs).max(axis=1)
+    top_left = np.asarray(affine)[:-1, :-1]
+    best_cosines = np.clip(np.abs(top_left / vs).max(axis=0), 0.0, 1.0)
     return np.arccos(best_cosines)
 
 
