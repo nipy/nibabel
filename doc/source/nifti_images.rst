@@ -485,6 +485,51 @@ find an optimum slope and intercept to best preserve the precision of the data
 in the output data type.  Because nibabel will set the scaling to undefined
 when loading the image, or creating a new image, this is the default behavior.
 
+Integer-valued images and masks
+===============================
+
+For masks and label images, small changes to the voxel values can change
+which voxels are selected.  The on-disk data type alone does not tell you
+whether the values returned by the array proxy are integers.  For an image
+with integer storage, ``get_fdata()`` returns floating-point values, and
+converting ``dataobj`` to an array also applies any slope and intercept
+stored in the proxy:
+
+>>> scaled_img.get_data_dtype() == np.dtype(np.int16)
+True
+>>> np.issubdtype(np.asanyarray(scaled_img.dataobj).dtype, np.floating)
+True
+
+Suppose a mask is calculated from floating-point image data.  Saving the
+floating-point array with a copied integer header may cause nibabel to scale
+the values to fit the integer storage type.  On reloading, a value intended
+to be 1 could be slightly less than 1.  Casting the reloaded array to an
+integer type would then truncate this value to 0.
+
+When creating a binary mask, store the mask as an integer array and specify
+the matching output data type, rather than inheriting the original image's
+data type:
+
+>>> mask_data = (scaled_img.get_fdata() > 20).astype(np.uint8)
+>>> mask_img = nib.Nifti1Image(mask_data, scaled_img.affine,
+...                           header=scaled_img.header, dtype=np.uint8)
+>>> nib.save(mask_img, 'mask.nii')
+>>> loaded_mask = nib.load('mask.nii')
+>>> loaded_data = np.asanyarray(loaded_mask.dataobj)
+>>> loaded_data.dtype == np.dtype(np.uint8)
+True
+>>> np.array_equal(loaded_data, mask_data)
+True
+
+Using ``np.asanyarray(img.dataobj)`` preserves the storage data type when no
+scaling is applied.  If scaling is present, it returns the scaled values,
+which can be floating point.  When reading an existing label image with
+scaling, inspect the scaled values before converting them to integers.  If
+rounding is appropriate for the labels, check that the values are sufficiently
+close to integers and representable in the desired output type before casting.
+For continuous-valued images, preserve the scaled values rather than rounding
+or casting them merely because the stored data type is integer.
+
 .. testcleanup::
 
     os.chdir(pwd)
