@@ -303,6 +303,15 @@ The data is identical to cropping the data block directly:
 True
 
 However, unused data did not need to be loaded into memory or scaled.
+
+When repeatedly slicing a large gzip-compressed image, installing
+``indexed-gzip`` allows nibabel to seek to the requested compressed data
+without decompressing the file from the beginning for every read. If reopening
+the underlying file for each read is still a concern, pass
+``keep_file_open=True`` to ``nibabel.load`` to reuse one file handle for the
+lifetime of the data proxy. This is most suitable when working with a small
+number of images; the default avoids retaining open handles for many images.
+
 Additionally, the image affine was adjusted so that the X-translation is
 32 voxels (64mm) less:
 
