@@ -707,8 +707,12 @@ class MultiframeWrapper(Wrapper):
         if frame_filters is None:
             frame_filters = DEFAULT_FRAME_FILTERS
         frame_filters = [filt for filt in frame_filters if filt.applies(self)]
+        # Track which frames of the (unfiltered) pixel array the remaining frames refer to
+        self._kept_frames = np.arange(len(self.frames))
         for filt in frame_filters:
-            self.frames = [f for f in self.frames if filt.keep(f)]
+            keep = [filt.keep(f) for f in self.frames]
+            self.frames = [f for f, k in zip(self.frames, keep) if k]
+            self._kept_frames = self._kept_frames[np.array(keep, dtype=bool)]
         # Make sure there is only one StackID remaining
         first_fcs = self.frames[0].get('FrameContentSequence', (None,))[0]
         if (
@@ -985,9 +989,9 @@ class MultiframeWrapper(Wrapper):
         if shape is None:
             raise WrapperError('No valid information for image shape')
         data = self.get_pixel_array()
-        # Roll frames axis to last and reorder
+        # Roll frames axis to last, drop frames that were filtered out and reorder
         if len(data.shape) > 2:
-            data = data.transpose((1, 2, 0))[..., self.frame_order]
+            data = data.transpose((1, 2, 0))[..., self._kept_frames[self.frame_order]]
         return data.reshape(shape, order='F')
 
     def _scale_data(self, data):
