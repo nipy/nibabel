@@ -82,6 +82,19 @@ def setup_module():
     )
 
 
+@pytest.mark.parametrize(('source', 'target'), [('trk', 'tck'), ('tck', 'trk')])
+def test_lazy_conversion(tmp_path, source, target):
+    path = pjoin(data_path, f'simple.{source}')
+    expected = nib.streamlines.load(path).streamlines
+    lazy = nib.streamlines.load(path, lazy_load=True).tractogram
+    out = tmp_path / f'converted.{target}'
+    nib.streamlines.save(lazy, out)
+    actual = nib.streamlines.load(out).streamlines
+    assert len(actual) == len(expected)
+    for result, reference in zip(actual, expected):
+        np.testing.assert_allclose(result, reference)
+
+
 def test_is_supported_detect_format(tmp_path):
     # Test is_supported and detect_format functions
     # Empty file/string

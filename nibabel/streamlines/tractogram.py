@@ -752,7 +752,16 @@ class LazyTractogram(Tractogram):
     @property
     def data(self):
         if self._data is not None:
-            return self._data()
+            if np.allclose(self._affine_to_apply, np.eye(4)):
+                return self._data()
+            return (
+                TractogramItem(
+                    apply_affine(self._affine_to_apply, item.streamline),
+                    item.data_for_streamline,
+                    item.data_for_points,
+                )
+                for item in self._data()
+            )
 
         def _gen_data():
             data_per_streamline_generators = {}
