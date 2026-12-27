@@ -240,6 +240,21 @@ def test_get_data_diff():
     assert type(test_return_2['DATA(diff 2:)'][2]['rel']) is np.float64
 
 
+@pytest.mark.parametrize(('max_abs', 'max_rel'), [(0.001, 0), (0, 0.001), (0.001, 0.001)])
+def test_get_data_diff_matching_nans(max_abs, max_rel):
+    a = np.array([np.nan, 2.0])
+    b = np.array([np.nan, 2.0005])
+    assert not get_data_diff([a, b], max_abs, max_rel)
+
+    b[1] = 3
+    record = get_data_diff([a, b], max_abs, max_rel)['DATA(diff 1:)'][1]
+    assert record == {'abs': 1, 'rel': 0.4}
+
+    b[:] = [0, 2]
+    assert get_data_diff([a, b], max_abs, max_rel)
+    assert get_data_diff([b, a], max_abs, max_rel)
+
+
 def test_main():
     test_names = [pjoin(data_path, f) for f in ('standard.nii.gz', 'example4d.nii.gz')]
     expected_difference = {

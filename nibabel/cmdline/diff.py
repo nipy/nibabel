@@ -235,6 +235,12 @@ def get_data_diff(files, max_abs=0, max_rel=0, dtype=np.float64):
                 mean_abs = (np.abs(d1) + np.abs(d2)) * 0.5
                 candidates = np.logical_or(mean_abs != 0, abs_diff != 0)
 
+                if max_abs or max_rel:
+                    # Exclude matching NaNs from both the maximum and the relative comparison.
+                    both_nan = np.isnan(d1) & np.isnan(d2)
+                    abs_diff[both_nan] = 0
+                    candidates[both_nan] = False
+
                 if max_abs:
                     candidates[abs_diff <= max_abs] = False
 
