@@ -241,6 +241,9 @@ class ArraySequence:
             build_cache = _BuildCache(self, common_shape, element.dtype)
         if common_shape != build_cache.common_shape:
             raise ValueError('All dimensions, except the first one, must match exactly')
+        if self._is_view:
+            self._data = self._data.copy()
+            self._is_view = False
         next_offset = build_cache.next_offset
         req_rows = next_offset + n_items
         if self._data.shape[0] < req_rows:
@@ -498,6 +501,9 @@ class ArraySequence:
             return seq
 
         if is_array_sequence(value) and seq._check_shape(value):
+            if seq._is_view and np.may_share_memory(seq._data, value._data):
+                # Read overlapping slices before writing through the view.
+                value = value.copy()
             elements = zip(
                 seq._offsets,
                 seq._lengths,
@@ -510,7 +516,8 @@ class ArraySequence:
             # Change seq.dtype to match the operation resulting type.
             o0, l0, o1, l1, o2, l2 = next(elements)
             tmp = getattr(self._data[o1 : o1 + l1], op)(value._data[o2 : o2 + l2])
-            seq._data = seq._data.astype(tmp.dtype)
+            if not seq._is_view:
+                seq._data = seq._data.astype(tmp.dtype)
             seq._data[o0 : o0 + l0] = tmp
 
             for o0, l0, o1, l1, o2, l2 in elements:
@@ -519,13 +526,19 @@ class ArraySequence:
                 )
 
         else:
+            if seq._is_view:
+                if isinstance(value, (list, tuple)):
+                    value = np.asarray(value)
+                elif isinstance(value, np.ndarray) and np.may_share_memory(seq._data, value):
+                    value = value.copy()
             args = [] if value is None else [value]  # Dealing with unary and binary ops.
             elements = zip(seq._offsets, seq._lengths, self._offsets, self._lengths)
 
             # Change seq.dtype to match the operation resulting type.
             o0, l0, o1, l1 = next(elements)
             tmp = getattr(self._data[o1 : o1 + l1], op)(*args)
-            seq._data = seq._data.astype(tmp.dtype)
+            if not seq._is_view:
+                seq._data = seq._data.astype(tmp.dtype)
             seq._data[o0 : o0 + l0] = tmp
 
             for o0, l0, o1, l1 in elements:

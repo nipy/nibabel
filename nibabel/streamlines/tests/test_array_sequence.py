@@ -67,6 +67,58 @@ def check_arr_seq_view(seq_view, seq):
     assert seq_view._lengths is not seq._lengths
 
 
+@pytest.mark.parametrize('operand', [10, ArraySequence([np.full((n, 3), 10) for n in (2, 4)])])
+def test_inplace_slice(operand):
+    seq = ArraySequence([np.zeros((n, 3)) for n in range(1, 5)])
+    view = seq[1::2]
+    view += operand
+
+    check_arr_seq_view(view, seq)
+    for i, array in enumerate(seq):
+        assert_array_equal(array, 10 if i % 2 else 0)
+
+
+def test_inplace_overlapping_slices():
+    seq = ArraySequence(np.arange(5).reshape(5, 1))
+    view = seq[1:]
+    view += seq[:-1]
+    assert_array_equal(seq.get_data(), [0, 1, 3, 5, 7])
+
+
+@pytest.mark.parametrize('operand', ['point', 'streamline', 'list'])
+def test_inplace_view_with_shared_operand(operand):
+    seq = ArraySequence(np.arange(24).reshape(4, 2, 3))
+    view = seq[:]
+    origin = {'point': view[1][0], 'streamline': view[1], 'list': [view[1][0]]}[operand]
+    expected = [array - origin for array in view]
+
+    view -= origin
+
+    check_arr_seq_view(view, seq)
+    assert_arrays_equal(seq, expected)
+
+
+@pytest.mark.parametrize('operation', ['append', 'generator', 'cached_append'])
+def test_append_after_inplace_slice(operation):
+    arrays = np.arange(24).reshape(4, 2, 3)
+    seq = ArraySequence(arrays)
+    view = seq[1:3]
+    view += 10
+
+    element = np.zeros((1, 3), dtype=arrays.dtype)
+    if operation == 'append':
+        view.append(element)
+    elif operation == 'generator':
+        view.extend(array for array in [element])
+    else:
+        view.append(element, cache_build=True)
+        view.finalize_append()
+
+    arrays[1:3] += 10
+    assert_arrays_equal(seq, arrays)
+    assert_arrays_equal(view, [*arrays[1:3], element])
+
+
 @pytest.mark.parametrize('operation', ['constructor', 'generator', 'extend', 'cached_append'])
 @pytest.mark.parametrize('shape', [(1, 1), (2, 1), (2, 2)])
 def test_build_rejects_mismatched_common_shape(operation, shape):
