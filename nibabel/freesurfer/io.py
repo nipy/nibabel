@@ -92,7 +92,7 @@ def _pack_rgb(rgb):
     out : ndarray, shape (n, 1)
         Annotation values for each color.
     """
-    bitshifts = 2 ** np.array([[0], [8], [16]], dtype=rgb.dtype)
+    bitshifts = 2 ** np.array([[0], [8], [16]], dtype=np.int64)
     return rgb.dot(bitshifts)
 
 
