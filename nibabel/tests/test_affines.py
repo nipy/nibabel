@@ -281,3 +281,16 @@ def test_rescale_affine_4d():
     assert_almost_equal(voxel_sizes(new_aff), new_zooms)
     new_centroid = apply_affine(new_aff, (orig_shape - 1) // 2)
     assert_almost_equal(new_centroid, orig_centroid)
+
+
+def test_obliquity_columns_vs_rows():
+    rot = from_matvec(euler2mat(z=0.5, y=0.6, x=0.7), [0.0, 0.0, 0.0])
+    assert_almost_equal(obliquity(rot), np.arccos(np.abs(rot[:-1, :-1]).max(axis=0)))
+
+    sheared = np.array(
+        [[1.0, 2.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+    )
+    assert_almost_equal(obliquity(sheared), [0.0, np.arccos(2.0 / np.sqrt(5.0)), 0.0])
+
+    slice_aff = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]
+    assert_almost_equal(obliquity(slice_aff), [0.0, 0.0])
