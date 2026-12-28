@@ -905,6 +905,22 @@ class TestLazyTractogram(unittest.TestCase):
         with pytest.raises(TypeError):
             LazyTractogram.from_data_func(_data_gen())
 
+    def test_lazy_data_affine(self):
+        item = TractogramItem(np.zeros((1, 3)), {'id': [1]}, {'fa': [0.5]})
+
+        def data():
+            yield item
+            raise AssertionError('Read past the requested streamline')
+
+        affine = np.eye(4)
+        affine[:3, 3] = [1, 2, 3]
+        lazy = LazyTractogram.from_data_func(data).apply_affine(affine)
+        for result in (next(lazy.data), next(iter(lazy))):
+            assert_array_equal(result.streamline, [[1, 2, 3]])
+            assert result.data_for_streamline == item.data_for_streamline
+            assert result.data_for_points == item.data_for_points
+        assert_array_equal(item.streamline, np.zeros((1, 3)))
+
     def test_lazy_tractogram_getitem(self):
         with pytest.raises(NotImplementedError):
             DATA['lazy_tractogram'][0]
