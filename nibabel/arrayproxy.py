@@ -418,11 +418,9 @@ class ArrayProxy(ArrayLike):
             scl_slope = scl_slope.astype(use_dtype)
         if np.can_cast(scl_inter, use_dtype):
             scl_inter = scl_inter.astype(use_dtype)
-        # Read array and upcast as necessary for big slopes, intercepts
-        scaled = apply_read_scaling(self._get_unscaled(slicer=slicer), scl_slope, scl_inter)
-        if dtype is not None:
-            scaled = scaled.astype(np.promote_types(scaled.dtype, dtype), copy=False)
-        return scaled
+        # __array__ casts the scaled data directly to the requested dtype.
+        # Promoting int64 and uint64 here would round through float64.
+        return apply_read_scaling(self._get_unscaled(slicer=slicer), scl_slope, scl_inter)
 
     def get_unscaled(self):
         """Read data from file
