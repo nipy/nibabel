@@ -1340,7 +1340,7 @@ def shape_zoom_affine(
            [ 0.,  0.,  0.,  1.]])
     """
     shape = np.asarray(shape)
-    zooms = np.array(zooms)  # copy because of flip below
+    zooms = np.array(zooms, dtype=float)  # copy because of flip below
     ndims = len(shape)
     if ndims != len(zooms):
         raise ValueError('Should be same length of zooms and shape')
