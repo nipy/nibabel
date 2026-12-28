@@ -1012,6 +1012,43 @@ class TestMultiFrameWrapper(TestCase):
         assert_array_equal(MFW(fake_mf).get_data(), data * 2.0 - 1)
 
     @dicom_test
+    def test_data_filtered_frames(self):
+        # Pixel data must come from the frames that the filters kept
+        fake_mf = deepcopy(self.MINIMAL_MF)
+        fake_mf.Rows = 2
+        fake_mf.Columns = 3
+        MFW = self.WRAPCLASS
+        # Two stacks, the second one stored in reverse slice order
+        dim_idxs = ((1, 1), (1, 2), (2, 3), (2, 2), (2, 1))
+        fake_mf.update(fake_shape_dependents(dim_idxs, sid_dim=0))
+        data = np.arange(30).reshape((2, 3, 5))
+        fake_mf.pixel_array = np.rollaxis(data, 2)
+        for stack_id, frames in ((1, [0, 1]), (2, [4, 3, 2])):
+            dw = MFW(fake_mf, frame_filters=(didw.FilterMultiStack(stack_id),))
+            assert_array_equal(dw.get_data(), data[..., frames])
+        # A single remaining frame
+        dim_idxs = ((1, 1), (1, 2), (1, 3), (1, 4), (2, 1))
+        fake_mf.update(fake_shape_dependents(dim_idxs, sid_dim=0))
+        dw = MFW(fake_mf, frame_filters=(didw.FilterMultiStack(2),))
+        assert_array_equal(dw.get_data(), data[..., 4])
+        # Diffusion data where the derived frame follows the directions of each slice
+        dim_idxs = ((1, 1, 1), (1, 1, 2), (1, 1, 3), (1, 2, 1), (1, 2, 2), (1, 2, 3))
+        fake_mf.update(fake_shape_dependents(dim_idxs, sid_dim=0))
+        fake_frames(
+            'MRDiffusionSequence',
+            'DiffusionDirectionality',
+            ['DIRECTIONAL', 'DIRECTIONAL', 'ISOTROPIC'] * 2,
+            fake_mf.PerFrameFunctionalGroupsSequence,
+        )
+        data = np.arange(36).reshape((2, 3, 6))
+        fake_mf.pixel_array = np.rollaxis(data, 2)
+        with pytest.warns(UserWarning, match='Derived images found and removed'):
+            dw = MFW(fake_mf)
+        assert dw.image_shape == (2, 3, 2, 2)
+        # Slices vary along the third axis, directions along the fourth
+        assert_array_equal(dw.get_data(), data[..., [[0, 1], [3, 4]]])
+
+    @dicom_test
     def test_scale_data(self):
         # Test data scaling
         fake_mf = deepcopy(self.MINIMAL_MF)
