@@ -294,6 +294,18 @@ def test_reshaped_is_proxy():
         prox.reshape((2, -1, 5))
 
 
+@pytest.mark.parametrize(('source', 'target'), [(np.int64, np.uint64), (np.uint64, np.int64)])
+def test_cast_preserves_exact_integers(source, target):
+    # Values fit both integer types, but not an intermediate float64.
+    values = [2**53 + 1, 2**53 + 3, 2**63 - 1]
+    data = np.array(values, dtype=source)
+    proxy = ArrayProxy(BytesIO(data.tobytes()), (data.shape, data.dtype))
+
+    result = np.asarray(proxy, dtype=target)
+    assert result.dtype == target
+    assert_array_equal(result, np.array(values, dtype=target))
+
+
 def test_get_obj_dtype():
     # Check get_obj_dtype(obj) returns same result as array(obj).dtype
     bio = BytesIO()
