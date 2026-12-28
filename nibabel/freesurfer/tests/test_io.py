@@ -113,6 +113,15 @@ def test_geometry():
     assert np.array_equal(faces_swapped, faces)
 
 
+@pytest.mark.parametrize('stamp', ['two\nlines', 'trailing newline\n'])
+def test_write_geometry_stamp_newline(tmp_path, stamp):
+    """A newline in the stamp would shift the binary data that follows it"""
+    surf_path = tmp_path / 'lh.test'
+    with pytest.raises(ValueError, match='newline'):
+        write_geometry(surf_path, np.eye(3), np.array([[0, 1, 2]]), create_stamp=stamp)
+    assert not surf_path.exists()
+
+
 @freesurfer_test
 @needs_nibabel_data('nitest-freesurfer')
 @pytest.mark.thread_unsafe

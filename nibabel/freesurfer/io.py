@@ -204,7 +204,8 @@ def write_geometry(filepath, coords, faces, create_stamp=None, volume_info=None)
     faces : numpy array
         nfaces x 3 array of defining mesh triangles.
     create_stamp : str, optional
-        User/time stamp (default: "created by <user> on <ctime>")
+        User/time stamp (default: "created by <user> on <ctime>").
+        Must not contain newlines, which mark the end of the stamp in the file.
     volume_info : dict-like or None, optional
         Key-value pairs to encode at the end of the file.
 
@@ -225,6 +226,8 @@ def write_geometry(filepath, coords, faces, create_stamp=None, volume_info=None)
 
     if create_stamp is None:
         create_stamp = f'created by {getpass.getuser()} on {time.ctime()}'
+    elif '\n' in create_stamp:
+        raise ValueError(f'create_stamp must not contain newlines: {create_stamp!r}')
 
     with open(filepath, 'wb') as fobj:
         magic_bytes.tofile(fobj)
