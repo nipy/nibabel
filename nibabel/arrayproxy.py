@@ -229,6 +229,7 @@ class ArrayProxy(ArrayLike):
             self.file_like,
             spec,
             mmap=self._mmap,
+            order=self.order,
             keep_file_open=self._keep_file_open,
         )
         if self._has_fh():
@@ -480,6 +481,7 @@ class ArrayProxy(ArrayLike):
             file_like=self.file_like,
             spec=(shape, self._dtype, self._offset, self._slope, self._inter),
             mmap=self._mmap,
+            order=self.order,
         )
 
 
