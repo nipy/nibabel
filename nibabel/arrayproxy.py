@@ -466,11 +466,15 @@ class ArrayProxy(ArrayLike):
         from functools import reduce
         from operator import mul
 
+        if any(e < -1 for e in shape):
+            raise ValueError(f'invalid negative dimension in shape {shape!s}')
         n_unknowns = len([e for e in shape if e == -1])
         if n_unknowns > 1:
             raise ValueError('can only specify one unknown dimension')
         elif n_unknowns == 1:
             known_size = reduce(mul, shape, -1)
+            if known_size == 0:
+                raise ValueError(f'cannot infer missing dimension in shape {shape!s}')
             unknown_size = size // known_size
             shape = tuple(unknown_size if e == -1 else e for e in shape)
 
