@@ -370,6 +370,22 @@ def test_decimal_rescale():
     assert dw.get_data().dtype != np.dtype(object)
 
 
+@dicom_test
+def test_philips_ct_rescale():
+    # The Philips rule for public scale factors is for MR only. A Philips CT
+    # image without Rescale Type has output units of HU (PS3.3 C.8.2.1).
+    ds = pydicom.Dataset()
+    ds.Manufacturer = 'Philips'
+    ds.RescaleSlope = 1
+    ds.RescaleIntercept = -1024
+    data = np.arange(6).reshape((2, 3))
+    ds.Modality = 'CT'
+    assert_array_equal(didw.Wrapper(ds)._scale_data(data), data - 1024)
+    ds.Modality = 'MR'
+    with pytest.warns(UserWarning, match='Unable to find Philips private scale factor'):
+        assert_array_equal(didw.Wrapper(ds)._scale_data(data), data)
+
+
 def fake_frames(seq_name, field_name, value_seq, frame_seq=None):
     """Make fake frames for multiframe testing
 
