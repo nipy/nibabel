@@ -253,6 +253,13 @@ def test_rescale_affine():
             assert_almost_equal(new_centroid, orig_centroid)
 
 
+def test_rescale_affine_array_like():
+    affine = [[2, 0, 0, -90], [0, 2, 0, -126], [0, 0, 2, -72], [0, 0, 0, 1]]
+    rescaled = rescale_affine(affine, (91, 109, 91), (1, 1, 1), (181, 217, 181))
+    assert_almost_equal(voxel_sizes(rescaled), (1, 1, 1))
+    assert_almost_equal(apply_affine(rescaled, [90, 108, 90]), [0, -18, 18])
+
+
 def test_rescale_affine_2d():
     # rescale_affine is documented for (N, N) affines, not just 4x4
     orig_shape = np.array([64, 48])
