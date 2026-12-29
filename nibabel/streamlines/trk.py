@@ -200,6 +200,10 @@ def decode_value_from_name(encoded_name):
     return name, value
 
 
+def _truncated_msg(count):
+    return f'TRK file is truncated: it ends partway through streamline {count + 1}.'
+
+
 class TrkFile(TractogramFile):
     """Convenience class to encapsulate TRK file format.
 
@@ -695,22 +699,32 @@ class TrkFile(TractogramFile):
                 if len(nb_pts_str) == 0:
                     break
 
+                if len(nb_pts_str) < i4_dtype.itemsize:
+                    raise DataError(_truncated_msg(count))
+
                 # Read number of points of the next streamline.
                 nb_pts = struct.unpack(nb_pts_dtype, nb_pts_str)[0]
 
-                # Read streamline's data
+                # Read streamline's data and properties
+                points_and_scalars_str = f.read(nb_pts * pts_and_scalars_size)
+                properties_str = f.read(properties_size)
+                if (
+                    len(points_and_scalars_str) < nb_pts * pts_and_scalars_size
+                    or len(properties_str) < properties_size
+                ):
+                    raise DataError(_truncated_msg(count))
+
                 points_and_scalars = np.ndarray(
                     shape=(nb_pts, nb_pts_and_scalars),
                     dtype=f4_dtype,
-                    buffer=f.read(nb_pts * pts_and_scalars_size),
+                    buffer=points_and_scalars_str,
                 )
 
                 points = points_and_scalars[:, :3]
                 scalars = points_and_scalars[:, 3:]
 
-                # Read properties
                 properties = np.ndarray(
-                    shape=(nb_properties,), dtype=f4_dtype, buffer=f.read(properties_size)
+                    shape=(nb_properties,), dtype=f4_dtype, buffer=properties_str
                 )
 
                 yield points, scalars, properties

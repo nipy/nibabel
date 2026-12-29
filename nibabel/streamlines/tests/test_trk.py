@@ -13,7 +13,7 @@ from ...testing import assert_arr_dict_equal, clear_and_catch_warnings, data_pat
 from .. import trk as trk_module
 from ..header import Field
 from ..tractogram import Tractogram
-from ..tractogram_file import HeaderError, HeaderWarning
+from ..tractogram_file import DataError, HeaderError, HeaderWarning
 from ..trk import (
     TrkFile,
     decode_value_from_name,
@@ -180,6 +180,21 @@ class TestTRK(unittest.TestCase):
         trk_struct['property_name'][0, 0] = b'colors\x003\x004'
         with pytest.raises(HeaderError):
             TrkFile.load(BytesIO(trk_bytes))
+
+    def test_load_truncated_file(self):
+        # A file that ends partway through a streamline, e.g. after an
+        # interrupted copy, should raise DataError rather than leak a struct
+        # or numpy buffer error.
+        for trk_key in ('simple_trk_fname', 'complex_trk_fname'):
+            _, trk_bytes = self.trk_with_bytes(trk_key)
+            hdr_size = TrkFile.HEADER_SIZE
+            # Cut inside the first point count, inside the first points, and
+            # one byte short of the end (in the last points or properties).
+            for cut in (hdr_size + 2, hdr_size + 4 + 5, len(trk_bytes) - 1):
+                for lazy_load in (False, True):
+                    with pytest.raises(DataError, match='truncated'):
+                        trk = TrkFile.load(BytesIO(trk_bytes[:cut]), lazy_load=lazy_load)
+                        list(trk.streamlines)
 
     def test_load_trk_version_1(self):
         # Simulate and test a TRK (version 1).
