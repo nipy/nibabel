@@ -351,6 +351,12 @@ def read_annot(filepath, orig_ids=False):
         RGBT + label id colortable array.
     names : list of bytes
         The names of the labels. The length of the list is n_labels.
+
+    Raises
+    ------
+    ValueError
+        If ``orig_ids`` is False and a nonzero annotation value has no entry
+        in the color table.
     """
     with open(filepath, 'rb') as fobj:
         dt = _ANNOT_DT
@@ -383,10 +389,18 @@ def read_annot(filepath, orig_ids=False):
     ctab[:, [4]] = _pack_rgb(ctab[:, :3])
 
     if not orig_ids:
-        ord = np.argsort(ctab[:, -1])
+        order = np.argsort(ctab[:, -1])
+        sorted_ids = ctab[order, -1]
         mask = labels != 0
+        values = labels[mask]
+        indices = np.searchsorted(sorted_ids, values)
+        if np.any(indices == len(sorted_ids)) or np.any(sorted_ids[indices] != values):
+            raise ValueError(
+                'Annotation contains values missing from its color table. '
+                'Use orig_ids=True to read the stored values.'
+            )
         labels[~mask] = -1
-        labels[mask] = ord[np.searchsorted(ctab[ord, -1], labels[mask])]
+        labels[mask] = order[indices]
     return labels, ctab, names
 
 
