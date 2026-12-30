@@ -34,7 +34,8 @@ def count_nonzero_voxels(img):
 def mask_volume(img):
     """Compute volume of mask image.
 
-    Equivalent to "fslstats /path/file.nii -V"
+    Spatial zooms are assumed to be in millimeters if the header does
+    not specify spatial units.
 
     Parameters
     ----------
@@ -58,7 +59,14 @@ def mask_volume(img):
     """
     if not spatial_axes_first(img):
         raise ValueError('Cannot calculate voxel volume for image with unknown spatial axes')
-    voxel_volume_mm3 = np.prod(img.header.get_zooms()[:3])
+    zooms = img.header.get_zooms()[:3]
+    if hasattr(img.header, 'get_xyzt_units'):
+        spatial_unit, _ = img.header.get_xyzt_units()
+        if spatial_unit == 'meter':
+            zooms = np.asarray(zooms) * 1000
+        elif spatial_unit == 'micron':
+            zooms = np.asarray(zooms) / 1000
+    voxel_volume_mm3 = np.prod(zooms)
     mask_volume_vx = count_nonzero_voxels(img)
     mask_volume_mm3 = mask_volume_vx * voxel_volume_mm3
 
