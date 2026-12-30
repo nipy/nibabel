@@ -50,9 +50,10 @@ nib-roi = "nibabel.cmdline.roi:main"
 parrec2nii = "nibabel.cmdline.parrec2nii:main"
 
 [project.optional-dependencies]
-all = ["nibabel[dicomfs,indexed_gzip,minc2,spm,zstd]"]
+all = ["nibabel[dicomfs,indexed_gzip,isal,minc2,spm,zstd]"]
 # Features
 indexed_gzip = ["indexed_gzip >=1.9.1"]
+isal = ["isal >=1.7.0"]
 dicom = ["pydicom >=2.3", "csa_header >=2.6.0"]
 dicomfs = ["nibabel[dicom]", "pillow >=10.2"]
 minc2 = ["h5py >=3.11"]
@@ -284,8 +285,8 @@ extras = [
   { replace = "if", condition = "not factor.none", then = ["dicomfs", "zstd"], extend = true },
   # Indexed gzip wheels are not available for 3.15 yet
   { replace = "if", condition = "(factor.full or factor.pre or factor.min) and not (factor.py315 or factor.py315t)", then = ["indexed_gzip"], extend = true },
-  # Matplotlib/scipy have wheels for everything except win32 (x86)
-  { replace = "if", condition = "(factor.full or factor.pre or factor.min) and not factor.x86", then = ["viewers", "spm"], extend = true },
+  # Matplotlib/scipy/isal have wheels for everything except win32 (x86)
+  { replace = "if", condition = "(factor.full or factor.pre or factor.min) and not factor.x86", then = ["viewers", "spm", "isal"], extend = true },
   # No 3.15 or win32 wheels for: h5py
   { replace = "if", condition = "(factor.full or factor.pre or factor.min) and not (factor.x86 or factor.py315 or factor.py315t)", then = ["minc2"], extend = true },
 ]
