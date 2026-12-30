@@ -117,7 +117,11 @@ def test_canonical_slicers():
         canonical_slicers((10,), shape, True)
     with pytest.raises(ValueError):
         canonical_slicers((1, 10), shape, True)
+    with pytest.raises(ValueError):
+        canonical_slicers((1, -11), shape)
+    assert canonical_slicers((1, -10), shape) == (1, 0)
     # Unless check_inds is False
+    assert canonical_slicers((1, -11), shape, False) == (1, -1)
     assert canonical_slicers((10,), shape, False) == (10, slice(None))
     assert canonical_slicers((1, 10), shape, False) == (1, 10)
     # Check negative -> positive
