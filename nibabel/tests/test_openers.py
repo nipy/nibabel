@@ -217,7 +217,9 @@ def test_file_like_wrapper():
 
 
 @pytest.mark.thread_unsafe
-def test_compressionlevel():
+def test_compressionlevel(monkeypatch):
+    # File sizes at different levels are only comparable from the same compressor
+    monkeypatch.setenv('NIBABEL_USE_ISAL', '0')
     # Check default and set compression level
     with open(__file__, 'rb') as fobj:
         my_self = fobj.read()
