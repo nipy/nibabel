@@ -43,6 +43,17 @@ Windows), and type::
 
 This will download and install NiBabel.
 
+To write ``.nii.gz`` and other gzip-compressed files faster, also install the
+optional isal_ package::
+
+    pip install nibabel[isal]
+
+NiBabel then uses it for compression levels 1 to 3; the default is 1. Any gzip
+reader can read the files, and the images in them are the same, but the
+compressed bytes are not the same as without isal_. If you need the same bytes,
+for example to compare checksums of compressed files, set the environment
+variable ``NIBABEL_USE_ISAL`` to ``0``.
+
 If you really like doing stuff manually, you can install NiBabel by downloading
 the source from `NiBabel pypi`_ .  Go to the pypi page and select the source
 distribution you want.  Download the distribution, unpack it, and then, from
@@ -92,6 +103,7 @@ Requirements
 *  PyDICOM_ 2.3.0 or greater (optional, for DICOM support)
 *  csa_header_ 2.6.0 or greater (optional, for reading Siemens MR protocols)
 *  `Python Imaging Library`_ 10.2 or greater (optional, for PNG conversion in DICOMFS)
+*  isal_ 1.7.0 or greater (optional, for faster writing of gzip-compressed files)
 *  pytest_ (optional, to run the tests)
 *  sphinx_ (optional, to build the documentation)
 
