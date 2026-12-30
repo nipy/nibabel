@@ -13,6 +13,7 @@ from __future__ import annotations
 import bz2
 import gzip
 import io
+import os
 import typing as ty
 
 try:
@@ -27,6 +28,7 @@ from .optpkg import optional_package
 
 if ty.TYPE_CHECKING:
     import indexed_gzip  # type: ignore[import]
+    from isal import igzip
 
     if not HAVE_ZSTD:  # PY313
         from backports import zstd  # type: ignore[import]
@@ -34,6 +36,7 @@ if ty.TYPE_CHECKING:
         HAVE_ZSTD = True
 
     HAVE_INDEXED_GZIP = True
+    HAVE_ISAL = True
     HAVE_ZSTD = True
 
     ModeRT = ty.Literal['r', 'rt']
@@ -46,6 +49,7 @@ if ty.TYPE_CHECKING:
 
 else:
     indexed_gzip, HAVE_INDEXED_GZIP, _ = optional_package('indexed_gzip')
+    igzip, HAVE_ISAL, _ = optional_package('isal.igzip')
     if not HAVE_ZSTD:  # PY313
         zstd, HAVE_ZSTD, _ = optional_package('backports.zstd')
 
@@ -112,6 +116,15 @@ class DeterministicGzipFile(gzip.GzipFile):
         )
 
 
+if HAVE_ISAL:
+
+    class DeterministicIGzipFile(DeterministicGzipFile, igzip.IGzipFile):
+        """Variant of DeterministicGzipFile that compresses with ISA-L
+
+        Compression levels range from 0 to 3.
+        """
+
+
 def gzip_open(
     filename: str,
     mode: Mode = 'rb',
@@ -124,8 +137,13 @@ def gzip_open(
     If opening a file for reading, and ``indexed_gzip`` is available,
     an ``IndexedGzipFile`` is returned.
 
-    Otherwise (opening for writing, or ``indexed_gzip`` not available),
-    a ``DeterministicGzipFile`` is returned.
+    If opening a file for writing with a ``compresslevel`` from 1 to 3, and
+    ``isal`` is available, a ``DeterministicIGzipFile`` is returned. It is
+    faster, and its output can be read by any gzip reader, but the compressed
+    bytes differ from those of a ``DeterministicGzipFile``. Set the environment
+    variable ``NIBABEL_USE_ISAL`` to ``0`` to not use ``isal``.
+
+    Otherwise, a ``DeterministicGzipFile`` is returned.
 
     Parameters:
     -----------
@@ -143,6 +161,15 @@ def gzip_open(
         Whether to keep the file handle open between reads. Ignored when writing,
         or when ``indexed_gzip`` is not present.
     """
+    # Higher levels ask for smaller files than ISA-L can produce
+    if (
+        HAVE_ISAL
+        and 'w' in mode
+        and compresslevel in (1, 2, 3)
+        and os.environ.get('NIBABEL_USE_ISAL') != '0'
+    ):
+        return DeterministicIGzipFile(filename, mode, compresslevel, mtime=mtime)
+
     if not HAVE_INDEXED_GZIP or mode != 'rb':
         gzip_file = DeterministicGzipFile(filename, mode, compresslevel, mtime=mtime)
 
