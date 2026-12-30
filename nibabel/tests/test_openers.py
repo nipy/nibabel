@@ -17,10 +17,19 @@ from gzip import GzipFile
 from io import BytesIO, UnsupportedOperation
 from unittest import mock
 
+import numpy as np
 import pytest
 from packaging.version import Version
 
-from .._compression import HAVE_INDEXED_GZIP, HAVE_ZSTD, DeterministicGzipFile, zstd
+from .. import _compression
+from .._compression import (
+    HAVE_INDEXED_GZIP,
+    HAVE_ISAL,
+    HAVE_ZSTD,
+    DeterministicGzipFile,
+    zstd,
+)
+from ..nifti1 import Nifti1Image
 from ..openers import BZ2File, ImageOpener, Opener
 from ..tmpdirs import InTemporaryDirectory
 
@@ -452,13 +461,34 @@ def test_DeterministicGzipFile_fileobj():
         assert md5sum('test.gz') == ref_chksum
 
 
-def test_bitwise_determinism():
+needs_isal = pytest.mark.skipif(not HAVE_ISAL, reason='isal is not installed')
+
+
+@pytest.mark.thread_unsafe
+@pytest.mark.parametrize(
+    ('have_isal', 'env', 'use_isal'),
+    [
+        (False, None, False),
+        pytest.param(True, None, True, marks=needs_isal),
+        pytest.param(True, '1', True, marks=needs_isal),
+        pytest.param(True, '0', False, marks=needs_isal),
+    ],
+)
+def test_bitwise_determinism(monkeypatch, have_isal, env, use_isal):
+    monkeypatch.setattr(_compression, 'HAVE_ISAL', have_isal)
+    if env is None:
+        monkeypatch.delenv('NIBABEL_USE_ISAL', raising=False)
+    else:
+        monkeypatch.setenv('NIBABEL_USE_ISAL', env)
+    gzip_class = _compression.igzip.IGzipFile if use_isal else GzipFile
     with InTemporaryDirectory():
         msg = b"Hello, I'd like to have an argument."
         # Canonical reference: No filename, no mtime
         # Use default compresslevel
         with open('ref.gz', 'wb') as fobj:
-            with GzipFile(filename='', mode='wb', compresslevel=1, fileobj=fobj, mtime=0) as gzobj:
+            with gzip_class(
+                filename='', mode='wb', compresslevel=1, fileobj=fobj, mtime=0
+            ) as gzobj:
                 gzobj.write(msg)
         anon_chksum = md5sum('ref.gz')
 
@@ -483,3 +513,67 @@ def test_bitwise_determinism():
         fnameA_chksum = md5sum('filenameA.gz')
         fnameB_chksum = md5sum('filenameB.gz')
         assert fnameA_chksum == fnameB_chksum != anon_chksum
+
+
+@needs_isal
+@pytest.mark.thread_unsafe
+@pytest.mark.parametrize(
+    ('kwargs', 'use_isal'),
+    [
+        ({}, True),
+        ({'compresslevel': 1}, True),
+        ({'compresslevel': 3}, True),
+        ({'compresslevel': 0}, False),
+        ({'compresslevel': 4}, False),
+        ({'compresslevel': 9}, False),
+    ],
+)
+def test_isal_levels(tmp_path, monkeypatch, kwargs, use_isal):
+    monkeypatch.delenv('NIBABEL_USE_ISAL', raising=False)
+    # ISA-L writes the fast levels, zlib writes the others
+    msg = b"Hello, I'd like to have an argument." * 1000
+    fname = str(tmp_path / 'test.gz')
+    with Opener(fname, 'wb', **kwargs) as fobj:
+        assert isinstance(fobj.fobj, DeterministicGzipFile)
+        assert isinstance(fobj.fobj, _compression.igzip.IGzipFile) == use_isal
+        # Write in pieces, as when writing an image
+        fobj.write(msg[:100])
+        fobj.write(msg[100:])
+        assert fobj.tell() == len(msg)
+    # Any gzip reader can read the file
+    with GzipFile(fname) as fobj:
+        assert fobj.read() == msg
+    with Opener(fname) as fobj:
+        assert fobj.read() == msg
+
+
+@needs_isal
+def test_isal_not_used_for_reading(tmp_path):
+    fname = str(tmp_path / 'test.gz')
+    with Opener(fname, 'wb') as fobj:
+        fobj.write(b'data')
+    with Opener(fname, 'rb', compresslevel=1) as fobj:
+        assert not isinstance(fobj.fobj, _compression.igzip.IGzipFile)
+        assert fobj.read() == b'data'
+
+
+@needs_isal
+@pytest.mark.thread_unsafe
+@pytest.mark.parametrize('dtype', ['uint8', 'int16', 'float32'])
+def test_isal_nifti_round_trip(tmp_path, monkeypatch, dtype):
+    monkeypatch.delenv('NIBABEL_USE_ISAL', raising=False)
+    data = np.arange(4 * 5 * 6 * 7, dtype=dtype).reshape((4, 5, 6, 7))
+    img = Nifti1Image(data, np.diag([2, 3, 4, 1]))
+    fname = tmp_path / 'test.nii.gz'
+    isal_class = _compression.DeterministicIGzipFile
+    with mock.patch.object(_compression, 'DeterministicIGzipFile', wraps=isal_class) as opened:
+        img.to_filename(fname)
+    opened.assert_called_once()
+    # Any gzip reader can read the file
+    with GzipFile(fname) as fobj:
+        assert fobj.read() == img.to_bytes()
+    loaded = Nifti1Image.from_filename(fname)
+    assert loaded.header == img.header
+    assert loaded.get_data_dtype() == np.dtype(dtype)
+    np.testing.assert_array_equal(loaded.affine, img.affine)
+    np.testing.assert_array_equal(np.asanyarray(loaded.dataobj), data)
