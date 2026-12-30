@@ -126,7 +126,7 @@ class MGHHeader(LabeledWrapStruct, SpatialHeader):
             # so limit to fixed fields
             binaryblock = binaryblock[:full_size] + b'\x00' * (full_size - len(binaryblock))
         super().__init__(binaryblock=binaryblock, endianness='big', check=False)
-        if not self._structarr['goodRASFlag']:
+        if self._structarr['goodRASFlag'] < 1:  # FreeSurfer writes -1 for invalid geometry
             self._set_affine_default()
         if check:
             self.check_fix()
@@ -383,10 +383,10 @@ class MGHHeader(LabeledWrapStruct, SpatialHeader):
         return structarr
 
     def _set_affine_default(self):
-        """If goodRASFlag is 0, set the default affine"""
+        """If goodRASFlag is 0, set the default (coronal, LIA) affine of FreeSurfer"""
         self._structarr['goodRASFlag'] = 1
         self._structarr['delta'] = 1
-        self._structarr['Mdc'] = [[-1, 0, 0], [0, 0, 1], [0, -1, 0]]
+        self._structarr['Mdc'] = [[-1, 0, 0], [0, 0, -1], [0, 1, 0]]
         self._structarr['Pxyz_c'] = 0
 
     def writehdr_to(self, fileobj):
