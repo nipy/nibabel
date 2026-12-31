@@ -331,3 +331,17 @@ def test_viewer_nonRAS_on_scroll():
     assert_array_equal(sag, data1[i_target, :, :])
     assert_array_equal(cor, data1[::-1, :, k_target].T)
     assert_array_equal(axi, data1[::-1, j_target - 1, :].T)
+
+
+@needs_mpl
+@pytest.mark.thread_unsafe
+def test_viewer_close_event():
+    from matplotlib.backend_bases import CloseEvent
+
+    viewer = OrthoSlicer3D(np.ones((5, 5, 5)))
+    try:
+        canvas = viewer.figs[0].canvas
+        canvas.callbacks.process('close_event', CloseEvent('close_event', canvas))
+        assert viewer._closed
+    finally:
+        viewer.close()
