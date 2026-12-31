@@ -256,7 +256,7 @@ class OrthoSlicer3D:
         for f in self._figs:
             self._plt.close(f)
 
-    def _cleanup(self):
+    def _cleanup(self, event=None):
         """Clean up before closing"""
         self._closed = True
         for link in list(self._links):  # make a copy before iterating
