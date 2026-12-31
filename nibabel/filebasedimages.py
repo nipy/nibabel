@@ -15,7 +15,7 @@ import typing as ty
 from copy import deepcopy
 from urllib import request
 
-from ._compression import COMPRESSION_ERRORS
+from ._compression import COMPRESSION_ERRORS, decompress_stream
 from .fileholders import FileHolder, FileMap
 from .filename_parser import TypesFilenamesError, _stringify_path, splitext_addext, types_filenames
 from .openers import ImageOpener
@@ -541,6 +541,9 @@ class SerializableImage(FileBasedImage):
 
         Convert to BytesIO to enable seeking, if input stream is not seekable
 
+        Streams compressed with gzip, bzip2 or Zstandard are detected from their
+        first bytes and decompressed into memory.
+
         Parameters
         ----------
         io_obj : IOBase object
@@ -548,6 +551,7 @@ class SerializableImage(FileBasedImage):
         """
         if not io_obj.seekable():
             io_obj = io.BytesIO(io_obj.read())
+        io_obj = decompress_stream(io_obj)
         return klass.from_file_map(klass._filemap_from_iobase(io_obj))
 
     def to_stream(self, io_obj: io.IOBase, **kwargs) -> None:
@@ -571,7 +575,8 @@ class SerializableImage(FileBasedImage):
         Parameters
         ----------
         bytestring : bytes
-            Byte string containing the on-disk representation of an image
+            Byte string containing the on-disk representation of an image,
+            which may be compressed (see :meth:`from_stream`)
         """
         return klass.from_stream(io.BytesIO(bytestring))
 
@@ -602,7 +607,7 @@ class SerializableImage(FileBasedImage):
         Parameters
         ----------
         url : str or urllib.request.Request object
-            URL of file to retrieve
+            URL of file to retrieve, which may be compressed (see :meth:`from_stream`)
         timeout : float, optional
             Time (in seconds) to wait for a response
         """

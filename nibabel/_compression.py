@@ -71,6 +71,50 @@ if HAVE_ZSTD:
     COMPRESSION_ERRORS += (zstd.ZstdError,)
 
 
+# Leading bytes that identify a compressed stream
+GZIP_MAGIC = b'\x1f\x8b'
+BZ2_MAGIC = b'BZh'
+ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
+
+
+def decompress_stream(stream: io.IOBase) -> io.IOBase:
+    """Decompress a seekable stream, if its first bytes show it is compressed
+
+    Streams have no file name to take a compression extension from, so gzip,
+    bzip2 and Zstandard are recognized by their magic numbers.
+
+    Parameters
+    ----------
+    stream : IOBase object
+        Readable, seekable stream
+
+    Returns
+    -------
+    stream : IOBase object
+        The input stream, at its original position, if it is not compressed.
+        Otherwise, a ``BytesIO`` with the decompressed contents.
+    """
+    raw = ty.cast('ty.BinaryIO', stream)
+    pos = raw.tell()
+    raw.seek(0)
+    magic = raw.read(4)
+    # Compressed streams are read from the start, others are left as they were
+    raw.seek(0)
+    fobj: ty.Any
+    if magic.startswith(GZIP_MAGIC):
+        fobj = gzip.GzipFile(fileobj=raw, mode='rb')
+    elif magic.startswith(BZ2_MAGIC):
+        fobj = bz2.BZ2File(raw, 'rb')
+    elif magic == ZSTD_MAGIC:
+        fobj = zstd.ZstdFile(raw, 'rb')
+    else:
+        raw.seek(pos)
+        return stream
+    # Closing these does not close the stream they read from
+    with fobj:
+        return io.BytesIO(fobj.read())
+
+
 class DeterministicGzipFile(gzip.GzipFile):
     """Deterministic variant of GzipFile
 
