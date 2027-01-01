@@ -160,7 +160,7 @@ jobs:
           ".tox/$TOX_ENV/Scripts/python" -c "import struct; assert struct.calcsize('P') == 4"
       - name: Run test suite
         run: tox run -v --skip-pkg-install --exit-and-dump-after 1200 -e "$TOX_ENV"
-      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      - uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         if: ${{ always() }}
         with:
           files: cov.xml
