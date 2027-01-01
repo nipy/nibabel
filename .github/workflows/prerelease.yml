@@ -28,33 +28,28 @@ concurrency:
 
 permissions:
   contents: read
-  issues: write
 
 jobs:
   test:
-    runs-on: ${{ matrix.os-arch[0] }}
-    continue-on-error: true
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os-arch:
-          - ['ubuntu-latest', 'x64']
-          - ['ubuntu-24.04-arm', 'arm64']
-          - ['windows-latest', 'x64']
-          - ['macos-latest', 'arm64']
-        python-version:
-          # Oldest SPEC0-supported Python (dependencies won't release for older)
-          - "3.13"
-          # Latest Python
-          - "3.15"
-          - "3.15t"
-          # Beta Python
-          # - "3.16"
-          # - "3.16t"
+        os: ['ubuntu-latest', 'ubuntu-24.04-arm', 'windows-latest', 'macos-latest']
+        env:
+          # Pre envs cover every supported minor; add 3.16 at beta
+          - py311-pre
+          - py312-pre
+          - py313-pre
+          - py314-pre
+          - py315-pre
+          - py315t-pre
+        include:
+          - {os: ubuntu-latest, env: py315t-pre-threaded}
+          - {os: macos-latest, env: py315t-pre-threaded}
 
     env:
-      DEPENDS: pre
-      ARCH: ${{ matrix.os-arch[1] }}
+      TOX_ENV: ${{ matrix.env }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,36 +57,39 @@ jobs:
           submodules: recursive
           fetch-depth: 0
           persist-credentials: false
-      - name: Setup uv and Python ${{ matrix.python-version }}
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          python-version: ${{ matrix.python-version }}
-          activate-environment: true
-      - name: Display Python version
-        run: python -c "import sys; print(sys.version)"
+      - name: Setup uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Install tox
-        run: uv tool install -v tox --with=tox-uv --with=tox-gh-actions
+        run: uv tool install -v tox --with=tox-uv
       - name: Show tox config
-        run: tox c
+        run: tox c -e "$TOX_ENV"
       - name: Setup test suite
-        run: tox run -vv --notest
+        run: tox run -vv --notest -e "$TOX_ENV"
       - name: Run test suite
-        id: pre
-        run: tox -v --skip-pkg-install --exit-and-dump-after 1200
-      - name: Create issue
-        # Workflows triggered by schedule only notify the workflow creator
-        # So let's open an issue to make sure this is visible to all
-        if: ${{ steps.pre.outcome != 'success' }}
-        uses: JasonEtco/create-an-issue@1b14a70e4d8dc185e5cc76d3bec9eab20257b2c5 # v2.9.2
+        run: tox run -v --skip-pkg-install --exit-and-dump-after 1200 -e "$TOX_ENV"
+
+  report:
+    needs: test
+    if: ${{ failure() }}
+    runs-on: ubuntu-slim
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      # Workflows triggered by schedule only notify the workflow creator
+      # So let's open an issue to make sure this is visible to all
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/workflows/workflow_failure.md
+          sparse-checkout-cone-mode: false
+      - uses: JasonEtco/create-an-issue@1b14a70e4d8dc185e5cc76d3bec9eab20257b2c5 # v2.9.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           run_id: ${{ github.run_id }}
           repository: ${{ github.repository }}
           workflow_name: PRE-RELEASE TESTS
         with:
-          filename: .github/workflow_failure.md
+          filename: .github/workflows/workflow_failure.md
           update_existing: true
           search_existing: open
-      - name: Return failure
-        if: ${{ steps.pre.outcome != 'success' }}
-        run: exit 1

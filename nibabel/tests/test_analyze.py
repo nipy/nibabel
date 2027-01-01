@@ -119,10 +119,19 @@ class TestAnalyzeHeader(tws._TestLabeledWrapStruct):
 
     def test_pixdim_checks(self):
         hdr_t = self.header_class()
-        for i in (1, 2, 3):
+        idcs = range(1, 4)
+        for i in idcs:
             hdr = hdr_t.copy()
             hdr['pixdim'][i] = -1
             assert self._dxer(hdr) == 'pixdim[1,2,3] should be positive'
+
+        for i in idcs:
+            hdr = hdr_t.copy()
+            hdr['pixdim'][i] = 0
+            assert self._dxer(hdr) in (
+                'pixdim[1,2,3] should be positive',
+                'pixdim[1,2,3] should be non-zero',
+            )
 
     @pytest.mark.thread_unsafe
     def test_log_checks(self):

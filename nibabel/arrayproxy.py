@@ -453,16 +453,12 @@ class ArrayProxy(ArrayLike):
             scl_slope = scl_slope.astype(use_dtype)
         if np.can_cast(scl_inter, use_dtype):
             scl_inter = scl_inter.astype(use_dtype)
-        # Read array and upcast as necessary for big slopes, intercepts
         # Subclasses written before ``copy`` existed do not take it
         kwargs = {} if copy is None else {'copy': copy}
         unscaled = self._get_unscaled(slicer=slicer, **kwargs)
-        scaled = apply_read_scaling(unscaled, scl_slope, scl_inter)
-        # Promotion normalizes byte order, so skip it when the dtype already
-        # matches, or a big-endian file would be cast twice to come back as is
-        if dtype is not None and scaled.dtype != np.dtype(dtype):
-            scaled = scaled.astype(np.promote_types(scaled.dtype, dtype), copy=False)
-        return scaled
+        # __array__ casts the scaled data directly to the requested dtype.
+        # Promoting int64 and uint64 here would round through float64.
+        return apply_read_scaling(unscaled, scl_slope, scl_inter)
 
     def get_unscaled(self):
         """Read data from file

@@ -110,14 +110,15 @@ and those environments do not depend on our local configurations.
 
 The simplest way to install the necessary tools is to run::
 
-    uv sync --group=dev
+    uv sync
 
-This will install tox_ and pre-commit_ with uv_ plugins into a local
-``.venv`` environment.
+This will install tox_ and pre-commit_ with their uv_ plugins, plus the test
+dependencies, into a local ``.venv`` environment.
+Daily work can then use ``uv run pytest``, and ``tox`` runs the full matrix.
 
 Otherwise, you may install tox using ``uv tool``::
 
-    uv tool install --with=tox-uv-bare tox
+    uv tool install --with=tox-uv tox
 
 Or in any environment with::
 
@@ -126,15 +127,16 @@ Or in any environment with::
 
 This will run the tests in several configurations, with multiple sets of
 optional dependencies.
-If you have multiple versions of Python installed in your path, it will
-repeat the process for each version of Python in our supported range.
+tox-uv downloads any Python interpreter you do not have, so a bare ``tox``
+runs every default environment, one per version of Python in our supported
+range.
 It may be useful to pick a particular version for rapid development::
 
-    tox -e py311-full-x64
+    tox run -e py311-full
 
 This will run the environment using the Python 3.11 interpreter, with the
-full set of optional dependencies that are available for 64-bit
-interpreters. If you are using 32-bit Python, replace ``-x64`` with ``-x86``.
+full set of optional dependencies.
+On 32-bit Windows Python, use ``py311-full-x86``.
 
 
 Style guide
@@ -190,7 +192,7 @@ Install the pre-commit hooks with::
 If pre-commit is not already installed in your environment,
 use one of the following::
 
-    uv sync --group=dev
+    uv sync
     # or
     uv tool install --with=pre-commit-uv-bare pre-commit
     # or

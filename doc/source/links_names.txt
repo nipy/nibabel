@@ -120,6 +120,7 @@
 .. _BrainVISA: http://brainvisa.info
 .. _anatomist: http://brainvisa.info
 .. _pydicom: http://www.pydicom.org/
+.. _csa_header: https://github.com/open-dicom/csa_header
 
 .. Not so python imaging projects
 .. _matlab: https://www.mathworks.com
