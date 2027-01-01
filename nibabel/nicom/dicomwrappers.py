@@ -449,25 +449,36 @@ class Wrapper:
     def _get_legacy_scale_factor(self, dcm_data):
         """Return scale factors from older 'Modality LUT' macro
 
-        For Philips data we require RescaleType is defined and not set to 'normalized'
+        For Philips data we require RescaleType is defined and not set to 'normalized',
+        unless there is no private scale factor to fall back to
         """
         pix_trans_seq = dcm_data.get('PixelValueTransformationSequence')
         if pix_trans_seq is not None:
             pix_trans = pix_trans_seq[0]
-            if self.vendor != Vendor.PHILIPS or pix_trans.get('RescaleType', 'US') not in (
-                '',
-                'US',
-                'normalized',
-            ):
+            if not self._philips_defers_to_private(dcm_data, pix_trans):
                 return (pix_trans.get('RescaleSlope', 1), pix_trans.get('RescaleIntercept', 0))
         if (
             dcm_data.get('RescaleSlope') is not None
             or dcm_data.get('RescaleIntercept') is not None
-        ) and not (
-            self.vendor == Vendor.PHILIPS
-            and dcm_data.get('RescaleType', 'US') in {'', 'US', 'normalized'}
-        ):
+        ) and not self._philips_defers_to_private(dcm_data, dcm_data):
             return (dcm_data.get('RescaleSlope', 1), dcm_data.get('RescaleIntercept', 0))
+
+    def _philips_defers_to_private(self, dcm_data, rescale):
+        """Whether public scale factors in `rescale` give way to the Philips private one
+
+        `rescale` holds the public scale factors, and is either `dcm_data` itself or an
+        item of its Pixel Value Transformation Sequence.  Philips data with undefined
+        units - no Rescale Type, or one of '', 'US' or 'normalized' - keeps its real
+        world units in the private scale factor, so the public scale factors are
+        ignored.  If there is no private scale factor to use instead, the public scale
+        factors are the best scaling available.
+        """
+        if self.vendor != Vendor.PHILIPS:
+            return False
+        rescale_type = rescale.get('RescaleType')
+        if rescale_type is not None:
+            return rescale_type in ('', 'US', 'normalized')
+        return self._get_philips_scale_factor(dcm_data) is not None
 
     def _get_philips_scale_factor(self, dcm_data):
         """Return scale factors from Philips private element
