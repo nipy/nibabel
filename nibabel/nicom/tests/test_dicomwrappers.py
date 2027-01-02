@@ -1,6 +1,7 @@
 """Testing DICOM wrappers"""
 
 import gzip
+import warnings
 from copy import deepcopy
 from decimal import Decimal
 from hashlib import sha1
@@ -368,6 +369,36 @@ def test_decimal_rescale():
     # rescale slope is a decimal
     dw = didw.wrapper_from_file(DATA_FILE_DEC_RSCL)
     assert dw.get_data().dtype != np.dtype(object)
+
+
+@dicom_test
+def test_philips_rescale_without_private_scale():
+    # Philips data without a Rescale Type keeps its real world units in a private
+    # scale factor. If that factor is missing, the public Rescale Slope/Intercept
+    # are the best scaling available and should be used
+    ds = pydicom.Dataset()
+    ds.Manufacturer = 'Philips'
+    ds.RescaleSlope = 2
+    ds.RescaleIntercept = -1024
+    data = np.arange(6).reshape((2, 3))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        scaled = didw.Wrapper(ds)._scale_data(data)
+    assert_array_equal(scaled, data * 2 - 1024)
+    assert not caught
+    # An explicit Rescale Type of undefined units is still respected
+    for rescale_type in ('', 'US', 'normalized'):
+        ds.RescaleType = rescale_type
+        with pytest.warns(UserWarning, match='Unable to find Philips private scale factor'):
+            assert_array_equal(didw.Wrapper(ds)._scale_data(data), data)
+    # Defined units take precedence over the private scale factor
+    ds.RescaleType = 'HU'
+    priv_block = ds.private_block(0x2005, 'Philips MR Imaging DD 001', create=True)
+    priv_block.add_new(0xE, 'FL', 3.0)
+    assert_array_equal(didw.Wrapper(ds)._scale_data(data), data * 2 - 1024)
+    # Undefined units use the private scale factor when it is available
+    delattr(ds, 'RescaleType')
+    assert_array_equal(didw.Wrapper(ds)._scale_data(data), data * 3)
 
 
 def fake_frames(seq_name, field_name, value_seq, frame_seq=None):
@@ -1108,9 +1139,10 @@ class TestMultiFrameWrapper(TestCase):
             assert_array_equal(data, MFW(fake_mf)._scale_data(data))
         fake_mf.RescaleSlope = 2.0
         fake_mf.RescaleIntercept = -1.0
-        for rescale_type in (None, '', 'US', 'normalized'):
-            if rescale_type is not None:
-                fake_mf.RescaleType = rescale_type
+        # With no private scale factor to defer to, the public scale factors are used
+        assert_array_equal(data * 2 - 1, MFW(fake_mf)._scale_data(data))
+        for rescale_type in ('', 'US', 'normalized'):
+            fake_mf.RescaleType = rescale_type
             with pytest.warns(
                 UserWarning,
                 match='Unable to find Philips private scale factor, cross-series comparisons may be invalid',
@@ -1147,15 +1179,18 @@ class TestMultiFrameWrapper(TestCase):
             pix_trans.RescaleType = 'mrad'
             frame.PixelValueTransformationSequence = [pix_trans]
         assert_array_equal(data * 2.5 - 4, MFW(fake_mf)._scale_data(data))
-        # If some frames are missing valid scale factors we should get a warning
+        # Frames without a Rescale Type fall back to their public scale factors
         for frame in fake_mf.PerFrameFunctionalGroupsSequence[2:]:
             delattr(frame.PixelValueTransformationSequence[0], 'RescaleType')
+        assert_array_equal(data * 2.5 - 4, MFW(fake_mf)._scale_data(data))
+        # A frame with no scale factors at all is left unscaled, with a warning
+        del fake_mf.PerFrameFunctionalGroupsSequence[3].PixelValueTransformationSequence
         with pytest.warns(
             UserWarning,
             match='Unable to find Philips private scale factor, cross-series comparisons may be invalid',
         ):
             assert_array_equal(
-                data * np.array([2.5, 2.5, 1, 1]) + np.array([-4, -4, 0, 0]),
+                data * np.array([2.5, 2.5, 2.5, 1]) + np.array([-4, -4, -4, 0]),
                 MFW(fake_mf)._scale_data(data),
             )
         # We can fall back to private scale factor on frame-by-frame basis
